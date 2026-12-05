@@ -6,6 +6,7 @@
 #include "q4_glue.hpp"
 #include "q4_moe.hpp"
 #include "q4_spec.hpp"
+#include "q4_ban.hpp"
 #include "ling32_kernels.hpp"
 
 #include <algorithm>
@@ -119,6 +120,8 @@ struct Q4Mtp::Impl {
     int* d_screen_ids = nullptr;
     void* screen_buf = nullptr;
     int* d_screen_idx = nullptr;
+    int* d_screen_ban = nullptr;    // STRATA_Q4_BAN_TOKENS: the screen rows whose token id is banned
+    int n_screen_ban = 0;
     int screen_rows = 0;
     bool use_screen = false;
     float* Rsel = nullptr;          // [hc*D] the drafter's residual streams of the selected row (input of the next draft step)
@@ -357,6 +360,8 @@ void Q4Mtp::destroy() {
     I.emb_rows = 0;
     if (I.d_screen_ids) { cudaFree(I.d_screen_ids); I.d_screen_ids = nullptr; }
     if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
+    if (I.d_screen_ban) { cudaFree(I.d_screen_ban); I.d_screen_ban = nullptr; }
+    I.n_screen_ban = 0;
     I.use_screen = false;
     I.screen_rows = 0;
     if (I.arena) { cudaFree(I.arena); I.arena = nullptr; }
@@ -471,14 +476,17 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
         L::fwht128(x, xlast, 1, D, s);
         if (use_screen && screen_rows > 0) {
             gemv_dense(screen, xlast, 1, lg, screen_rows, s);
+            gpu::ban_apply_list(lg, 1, screen_rows, screen_rows, d_screen_ban, n_screen_ban, s);   // the banned ids in screen-row order (load_screen)
             L::argmax_rows(lg, 1, screen_rows, d_screen_idx, s);
             gather_token_kernel<<<1, 32, 0, s>>>(d_screen_ids, d_screen_idx, d_tok_out);
         } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
             // draft head over the first head_rows token ids only (the packed S8_K rows are contiguous): the lm_head read is the biggest part of a drafter pass
             gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
+            gpu::ban_apply(lg, 1, head_rows, head_rows, s);   // STRATA_Q4_BAN_TOKENS: the drafter never proposes a banned id
             L::argmax_rows(lg, 1, head_rows, d_tok_out, s);
         } else {
             gemv_dense(tgt->head, xlast, 1, lg, c.V, s);
+            gpu::ban_apply(lg, 1, c.V, c.V, s);
             L::argmax_rows(lg, 1, c.V, d_tok_out, s);
         }
     }
@@ -525,6 +533,22 @@ bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
     if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_ids), raw.size()), "screen ids", err) || !cu_ok(cudaMemcpy(I.d_screen_ids, raw.data(), raw.size(), cudaMemcpyHostToDevice), "screen ids H2D", err) ||
         !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_idx), 8), "screen idx", err))
         return false;
+    {   // STRATA_Q4_BAN_TOKENS: the banned token ids as screen-row indices (the screen head's rows are a token id subset)
+        int nb = 0;
+        const int* hb = gpu::ban_host_ids(&nb);
+        if (nb > 0) {
+            std::vector<int> sb;
+            const int32_t* sid = reinterpret_cast<const int32_t*>(raw.data());
+            for (int r = 0; r < rows; ++r)
+                if (std::binary_search(hb, hb + nb, static_cast<int>(sid[r]))) sb.push_back(r);
+            if (!sb.empty()) {
+                if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_screen_ban), sb.size() * sizeof(int)), "screen ban", err) ||
+                    !cu_ok(cudaMemcpy(I.d_screen_ban, sb.data(), sb.size() * sizeof(int), cudaMemcpyHostToDevice), "screen ban H2D", err))
+                    return false;
+                I.n_screen_ban = static_cast<int>(sb.size());
+            }
+        }
+    }
     if (!f.read_tensor(*th, 2, raw, err)) return false;
     if (!cu_ok(cudaMalloc(&I.screen_buf, raw.size()), "screen head", err) || !cu_ok(cudaMemcpy(I.screen_buf, raw.data(), raw.size(), cudaMemcpyHostToDevice), "screen head H2D", err)) return false;
     I.screen.p = static_cast<const uint8_t*>(I.screen_buf);

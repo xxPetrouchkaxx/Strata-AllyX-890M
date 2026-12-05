@@ -18,6 +18,8 @@
 #include "q4_serve.hpp"
 #include "q4_tier.hpp"
 #include "q4_mtp.hpp"
+#include "q4_ban.hpp"
+#include "q4_blas.hpp"
 #include "q4_elastic.hpp"
 #include "strata/core/vmm.hpp"
 #include "q4_kv_elastic.hpp"
@@ -145,6 +147,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--spec-eager") o.spec_eager = true;
         else if (a == "--ngram-spec") set_env_once("STRATA_Q4_NGRAM", "1");                 // n-gram / prompt-lookup drafts chained with the MTP drafter (q4_mtp.hpp SpecDecoder)
         else if (a == "--ngram-draft") { set_env_once("STRATA_Q4_NGRAM", "1"); set_env_once("STRATA_Q4_NGRAM_DRAFT", next()); }
+        else if (a == "--ban-tokens") set_env_once("STRATA_Q4_BAN_TOKENS", next());   // token ids masked to -1e30 after the lm_head (q4_ban.hpp)
         else if (a == "--spec-host") o.spec_host = true;   // the host-accept (sampling) cycle even for temperature 0: the test of the sampling path
         else if (a == "--mtp-vocab") o.mtp_vocab = std::atoi(next());
         else if (a == "--mtp-screen") o.mtp_screen = true;
@@ -253,6 +256,7 @@ int main(int argc, char** argv) {
     lo.load_experts = false;
     uint64_t free0 = 0, total0 = 0;
     cudaSetDevice(o.device);
+    gpu::blas_early(o.device);   // the hipBLASLt handle (HIP prefill projections) before any model allocation: made later it costs the first prompt batch ~1.3 s or breaks the MTP init (q4_blas.hpp)
     bool integrated = false;
     free0 = q4_free_device_bytes(o.device, &total0, &integrated);
     const int el_mode = o.elastic >= 0 ? o.elastic : ((!integrated && strata::core::vmm_available()) ? 1 : 0);   // auto: the elastic tier wherever the driver can map virtual memory
@@ -344,6 +348,10 @@ int main(int argc, char** argv) {
     }
 
     const int V = model.cfg.V;
+    if (const char* bp = std::getenv("STRATA_Q4_BAN_TOKENS"); bp && *bp) {   // before the MTP drafter (its screen head remaps the list) and before any graph capture
+        if (!gpu::ban_load(bp, V, err)) { std::fprintf(stderr, "ban tokens: %s\n", err.c_str()); return 1; }
+        std::printf("ban tokens: %d ids masked after the lm_head (%s)\n", gpu::g_ban_n, bp);
+    }
     Q4Mtp mtp;
     const bool use_mtp = !o.mtp.empty();
     if (use_mtp) {
@@ -356,6 +364,7 @@ int main(int argc, char** argv) {
         if (o.mtp_screen && !mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
         std::printf("%s\n", mtp.report().c_str());
     }
+    gpu::blas_prepare();   // fallback when blas_early did not make the handle (no-op otherwise); never between the model load and the MTP drafter's init: that makes the drafter's init fail on gfx1150
     if (o.serve) {
         ServeCfg sc;
         sc.max_ctx = o.max_ctx;

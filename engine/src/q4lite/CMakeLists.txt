@@ -103,7 +103,9 @@ add_library(q4lite_gpu STATIC
   ${_ling}/ling32_kernels.cu ${_ling}/ling32_layers.cu ${_ling}/ling32_moe_tc.cu ${_ling}/ling32_mla_exp.cu ${_ling}/ling32_mla_exp_hip.cu
   ${engine_root}/src/kernels/cuda/mla_latent_attn.cu
   # Qwen4
-  q4_model.cu q4_glue.cu q4_gemv.cu q4_hc.cu q4_router.cu q4_moe.cu q4_loop.cu q4_engine.cu q4_mtp.cu q4_spec.cu q4_tier.cu
+  q4_model.cu q4_glue.cu q4_gemv.cu q4_hc.cu q4_blas.cu q4_router.cu q4_moe.cu q4_loop.cu q4_engine.cu q4_mtp.cu q4_spec.cu q4_tier.cu
+  # STRATA_Q4_BAN_TOKENS / --ban-tokens: the banned-token logit mask after the lm_head (q4_ban.hpp)
+  q4_ban.cu
   # Q4-ELASTIC: the experts and the KV pools in virtual memory (core/vmm.hpp)
   q4_elastic.cu q4_kv_elastic.cu ${engine_root}/src/core/vmm.cpp)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/q4_mixers_fn.cu")
@@ -131,6 +133,23 @@ if(NOT Q4LITE_HIP AND "60" IN_LIST Q4LITE_CUDA_ARCH)
   target_compile_options(q4lite_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-include;${CMAKE_CURRENT_SOURCE_DIR}/q4_dp4a_compat.cuh>)
 endif()
 target_link_libraries(q4lite_gpu PUBLIC q4lite_core ${_q4_rt})
+if(Q4LITE_HIP)
+  # the dense projections of prompt batches through hipBLASLt (q4_blas.cu; STRATA_Q4_HIPBLAS=0 at run time keeps the old kernels).  Without the package the path compiles to stubs.
+  option(Q4LITE_HIPBLASLT "Link hipBLASLt for the prefill dense projections (HIP)" ON)
+  if(Q4LITE_HIPBLASLT)
+    find_package(hipblaslt CONFIG QUIET)
+  endif()
+  if(Q4LITE_HIPBLASLT AND TARGET roc::hipblaslt)
+    # the hipBLASLt calls are plain C++ without the hip_compat shim (its CUDA-name macros collide with hipBLASLt's bf16 header)
+    add_library(q4lite_blaslt STATIC q4_blaslt.cpp)
+    target_link_libraries(q4lite_blaslt PUBLIC roc::hipblaslt hip::host)
+    target_link_libraries(q4lite_gpu PUBLIC q4lite_blaslt)
+    target_compile_definitions(q4lite_gpu PRIVATE Q4LITE_HIPBLASLT=1)
+    message(STATUS "strata-q4-lite: hipBLASLt ${hipblaslt_VERSION} for the prefill dense projections")
+  else()
+    message(STATUS "strata-q4-lite: no hipBLASLt (prefill dense projections keep the WMMA / GEMV kernels)")
+  endif()
+endif()
 if(NOT Q4LITE_HIP)
   set_target_properties(q4lite_gpu PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
 endif()

@@ -8,6 +8,7 @@
 #include "q4_moe.hpp"
 #include "q4_router.hpp"
 #include "q4_spec.hpp"
+#include "q4_ban.hpp"
 #include "q4_prof.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/kernels/ngram.hpp"
@@ -171,6 +172,14 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
                 ling32::gpu::g_w2_pack = 0;
             }
         }
+        // the dense projections of prompt batches (GDN in / out, attention q / k / v / indexer / o, shared expert, PLE): hipBLASLt over per-call fp16 decodes of the S_K matrices (q4_blas.hpp).
+        // STRATA_Q4_HIPBLAS=0 keeps the kernels above; STRATA_Q4_HIPBLAS_MIN_N (default 96: below it the per-call weight decode costs more than the WMMA GEMM saves on gfx1150) is the smallest batch
+        // that uses it (decode and the verify windows, N <= 16, never do).
+        gpu::g_blas_min_n = 0;
+        if (gpu::blas_available() && env_int("STRATA_Q4_HIPBLAS", 1) != 0) {
+            const int mn = env_int("STRATA_Q4_HIPBLAS_MIN_N", 96);
+            if (mn > 16 && gpu::blas_init(opt.device, std::getenv("STRATA_Q4_HIPBLAS_VERBOSE") != nullptr)) gpu::g_blas_min_n = mn;
+        }
     }
 #endif
     Impl& I = *p_;
@@ -189,6 +198,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
               dalloc(&I.lg, static_cast<size_t>(opt.logits_rows) * c.V, "logits", err) && dalloc(&I.xlast, static_cast<size_t>(opt.logits_rows) * D, "xlast", err) &&
               dalloc(&I.rot, M * HD, "rot", err) && dalloc(&I.trot, M * c.hc_rank, "trot", err) && dalloc(&I.shr, M * c.I_shared, "shr", err);
     if (!ok) return false;
+    gpu::blas_set_scratch(I.u, M * HD * sizeof(float), I.rot, M * HD * sizeof(float));   // the hipBLASLt path's fp16 staging between two hyper-connection reads (q4_blas.hpp)
     if (model.h_embed) {
         I.embrow_bytes = static_cast<size_t>(D / 256) * 262;
         std::vector<int> iota(M);
@@ -269,6 +279,8 @@ void Q4Engine::destroy() {
     if (I.loop_mprev) { cudaFree(I.loop_mprev); I.loop_mprev = nullptr; }
     gpu::grouped_free(I.moe.gw);
     gpu::dense_release();
+    gpu::blas_set_scratch(nullptr, 0, nullptr, 0);
+    gpu::blas_release();
     if (I.moe.ctr) { cudaFree(I.moe.ctr); I.moe.ctr = nullptr; }
     if (I.rctr) { cudaFree(I.rctr); I.rctr = nullptr; }
     float** fp[] = {&I.h, &I.hn, &I.u, &I.x, &I.y, &I.t, &I.raw, &I.xr, &I.rlog, &I.rw, &I.sh_a, &I.sh_y, &I.sg, &I.gu, &I.act, &I.ye, &I.ple_emb, &I.ple_key, &I.ple_kn, &I.ple_qn, &I.ple_val,
@@ -390,6 +402,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     // hyper-connection read: h -> x (the mixed input of the sub-layer) and raw (the inject weights); optionally xr = fwht128(x)
     static const bool no_fuse = std::getenv("STRATA_Q4_NOFUSE") != nullptr;
     auto f_hc_read = [&](const HcWeights& hw, bool want_xr, cudaStream_t st) {
+        gpu::blas_scratch_arm(false);   // u / rot are this read's scratch; the projections after it may stage their fp16 copies there
         if (!no_fuse && hw.down.qp && hw.up.qp && (!hw.inject.p || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
             gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, hw.inject.p ? hw.inject.qp : nullptr, hw.inject.p ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, N, I.hn,
                                I.rot, I.t, I.raw, I.x, st);
@@ -407,6 +420,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (hw.inject.p) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
         }
         if (want_xr) L::fwht128(I.x, I.xr, N, D, st);
+        gpu::blas_scratch_arm(true);
     };
     auto f_inject = [&](cudaStream_t st) { gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, st); };
     std::string stage_err;   // the SSD tier's failure (f_moe cannot return one)
@@ -417,7 +431,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const bool two = !opt.profile && I.s2 && !std::getenv("STRATA_Q4_ONE_STREAM");
         cudaStream_t s2 = two ? I.s2 : st;
         if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
-        const bool sh_tc = N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
+        const bool sh_blas = N > 1 && gpu::g_blas_min_n > 0 && N >= gpu::g_blas_min_n && gpu::blas_dense(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, I.xr, N, I.sh_a, c.I_shared, s2) &&
+                             gpu::blas_dense(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, I.xr, N, I.shr, c.I_shared, s2);   // prefill batches on HIP: hipBLASLt
+        const bool sh_tc = sh_blas || N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
                            gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
         if (sh_tc) gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // prefill batches: two tensor-core GEMMs + the SwiGLU
         else L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
@@ -447,6 +463,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             const float* xl = I.x + static_cast<size_t>(N - n_logits) * D;
             L::fwht128(xl, I.xlast, n_logits, D, st);
             gemv_dense(m_->head, I.xlast, n_logits, I.lg, c.V, st);
+            gpu::ban_apply(I.lg, n_logits, c.V, c.V, st);   // STRATA_Q4_BAN_TOKENS (q4_ban.hpp): no launch when unset
         }
     };
     // PLE: host hash + SSD gather + upload (eager), then kernels
