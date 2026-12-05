@@ -22,6 +22,7 @@ extern int g_blas_min_n;   // 0 = off (CUDA, or STRATA_Q4_HIPBLAS=0); batches wi
 bool blas_available();                    // linked with hipBLASLt
 bool blas_init(int device, bool verbose);    // creates the hipBLASLt handle (false: the path stays off)
 bool blas_dense(const uint8_t* W, int code, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
+bool blas_dense_f32(const float* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
 // fp16 staging in engine buffers that are idle between two hyper-connection reads (Q4Engine: u and rot, [max_tokens][hc * D] floats each); blas_scratch_arm(false) at the start of a
 // hyper-connection read, (true) at its end.  Unarmed, too small or overlapping the call's input / output: buffers of our own.
 void blas_set_scratch(void* w, size_t w_bytes, void* x, size_t x_bytes);

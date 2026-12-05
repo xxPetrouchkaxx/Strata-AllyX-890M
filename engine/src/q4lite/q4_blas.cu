@@ -209,6 +209,40 @@ bool blas_dense(const uint8_t* W, int code, int rows, int K, const float* x, int
     return lt::gemm(rows, K * mul, N, out_stride, w16, x16, out, S.lt_ws_bytes ? ws.lt_ws : nullptr, S.lt_ws_bytes, static_cast<void*>(s));
 }
 
+bool blas_dense_f32(const float* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    State& S = st();
+    if (!W || !x || N < 1 || rows < 1 || K < 4 || (K & 3) || out_stride < rows) return false;
+    if (!S.tried) {
+        S.tried = true;
+        if (!lt::init(S.device, S.verbose)) g_blas_min_n = 0;
+    }
+    if (!lt::ready()) return false;
+    const Terms tm = terms_of(S.mode);
+    const int mul = tm.n;
+    const size_t wn = static_cast<size_t>(rows) * K * mul;
+    if (wn > kMaxWeights) return false;
+    std::lock_guard<std::mutex> lk(S.mu);
+    StreamWs& ws = S.ws[s];
+    const size_t xn = static_cast<size_t>(N) * K * mul;
+    auto overlap = [](const void* a, size_t ab, const void* b, size_t bb) { return a && b && static_cast<const char*>(a) < static_cast<const char*>(b) + bb && static_cast<const char*>(b) < static_cast<const char*>(a) + ab; };
+    const size_t xb = static_cast<size_t>(N) * K * sizeof(float), ob = static_cast<size_t>(N) * out_stride * sizeof(float);
+    auto usable = [&](void* p, size_t cap, size_t need) { return S.armed && p && need <= cap && !overlap(p, need, x, xb) && !overlap(p, need, out, ob); };
+    __half* w16 = usable(S.sc_w, S.sc_w_bytes, wn * 2) ? static_cast<__half*>(S.sc_w) : nullptr;
+    __half* x16 = usable(S.sc_x, S.sc_x_bytes, xn * 2) ? static_cast<__half*>(S.sc_x) : nullptr;
+    if (!w16) {
+        if (!ensure(reinterpret_cast<void**>(&ws.w16), ws.w_cap, wn * 2)) return false;
+        w16 = ws.w16;
+    }
+    if (!x16) {
+        if (!ensure(reinterpret_cast<void**>(&ws.x16), ws.x_cap, xn * 2)) return false;
+        x16 = ws.x16;
+    }
+    if (S.lt_ws_bytes && !ensure(&ws.lt_ws, ws.lt_cap, S.lt_ws_bytes)) return false;
+    k_x_to_f16<<<static_cast<unsigned>((static_cast<size_t>(rows) * (K >> 2) + 255) / 256), 256, 0, s>>>(W, rows, K, w16, tm.n, tm.wsel);
+    k_x_to_f16<<<static_cast<unsigned>((static_cast<size_t>(N) * (K >> 2) + 255) / 256), 256, 0, s>>>(x, N, K, x16, tm.n, tm.xsel);
+    return lt::gemm(rows, K * mul, N, out_stride, w16, x16, out, S.lt_ws_bytes ? ws.lt_ws : nullptr, S.lt_ws_bytes, static_cast<void*>(s));
+}
+
 void blas_release() {
     // the per-stream buffers only: the hipBLASLt handle lives as long as the process (Q4Engine::init begins with destroy(), after blas_early has made it)
     State& S = st();
@@ -225,6 +259,7 @@ void blas_release() {
 bool blas_available() { return false; }
 bool blas_init(int, bool) { return false; }
 bool blas_dense(const uint8_t*, int, int, int, const float*, int, float*, int, cudaStream_t) { return false; }
+bool blas_dense_f32(const float*, int, int, const float*, int, float*, int, cudaStream_t) { return false; }
 void blas_prepare() {}
 void blas_early(int) {}
 void blas_set_scratch(void*, size_t, void*, size_t) {}

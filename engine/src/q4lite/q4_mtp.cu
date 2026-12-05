@@ -7,6 +7,7 @@
 #include "q4_moe.hpp"
 #include "q4_spec.hpp"
 #include "q4_ban.hpp"
+#include "q4_blas.hpp"
 #include "ling32_kernels.hpp"
 
 #include <algorithm>
@@ -134,11 +135,21 @@ struct Q4Mtp::Impl {
     bool draft_step(int j, std::string& err);
     bool run_graph(cudaGraphExec_t& ge, int& state, const std::function<bool(cudaStream_t)>& body_fn, std::string& err);
 
+    void dense_f32(const float* W, int rows, int K, const float* x_in, int N, float* out) {
+        static const bool mtp_blas_on = []() {
+            const char* e = std::getenv("STRATA_Q4_MTP_HIPBLAS");
+            return !(e && e[0] == '0');
+        }();
+        if (mtp_blas_on && gpu::g_blas_min_n > 0 && N >= gpu::g_blas_min_n && rows >= 32 && (K & 3) == 0 &&
+            gpu::blas_dense_f32(W, rows, K, x_in, N, out, rows, s))
+            return;
+        L::gemv_f32(W, rows, K, x_in, N, out, s);
+    }
     void hc_read(const Hc& w, const float* R, int n, bool inject, float* xout) {
         gpu::hc_norm(R, w.norm, n, c.hc, c.D, c.eps, hn, s);
-        L::gemv_f32(w.down, c.hc_rank, c.hcD(), hn, n, t, s);
+        dense_f32(w.down, c.hc_rank, c.hcD(), hn, n, t);
         gpu::hc_down_act(t, n, c.hc_rank, c.hc, s);
-        L::gemv_f32(w.up, c.hcD(), c.hc_rank, t, n, u, s);
+        dense_f32(w.up, c.hcD(), c.hc_rank, t, n, u);
         gpu::hc_mix(u, hn, n, c.hc, c.D, xout, s);
         if (inject) L::gemv_f32(w.inject, c.hc, c.hcD(), hn, n, raw, s);
     }
@@ -427,20 +438,20 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     }
     L::fwht128(E, Ex, n, D, s);
     rms_rows_kernel<<<n, 256, 0, s>>>(Ex, emb_n1, D, c.eps, en);
-    L::gemv_f32(fc_emb, D, D, en, n, e2, s);
+    dense_f32(fc_emb, D, D, en, n, e2);
     // h2 = fc_hidden @ rmsnorm_flat(R) per stream; Rm = h2 + e2
     sec("embed_fc_emb");
     rms_rows_kernel<<<n, 256, 0, s>>>(d_R, hid_n1, HD, c.eps, HN);
-    L::gemv_f32(fc_hid, D, D, HN, n * c.hc, H2, s);
+    dense_f32(fc_hid, D, D, HN, n * c.hc, H2);
     add_bcast_kernel<<<dim3((HD + 255) / 256, n), 256, 0, s>>>(H2, e2, c.hc, D, Rm);
     // attention half
     sec("fc_hid");
     hc_read(ahc, Rm, n, true, x);
     sec("hc_attn");
-    L::gemv_f32(wq, 2 * c.q_dim(), D, x, n, pq, s);
-    L::gemv_f32(wk, c.kv_dim(), D, x, n, pk, s);
-    L::gemv_f32(wv, c.kv_dim(), D, x, n, pv, s);
-    L::gemv_f32(w_ix, as.ix_width(), D, x, n, pix, s);
+    dense_f32(wq, 2 * c.q_dim(), D, x, n, pq);
+    dense_f32(wk, c.kv_dim(), D, x, n, pk);
+    dense_f32(wv, c.kv_dim(), D, x, n, pv);
+    dense_f32(w_ix, as.ix_width(), D, x, n, pix);
     sec("qkv_gemv");
     if (mode == 0) {
         if (!attn_run(as, aw, ast, asc, pq, pk, pv, pix, n, pos0, po, s, err, aopt, nullptr)) return false;
@@ -449,18 +460,18 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
         if (mode == 2 && !attn_window_commit_dev(as, aw, ast, win, vb, n, keep_dev, s, err)) return false;
     }
     sec("attn_run");
-    L::gemv_f32(wo, D, c.q_dim(), po, n, y, s);
+    dense_f32(wo, D, c.q_dim(), po, n, y);
     gpu::hc_inject(Rm, y, raw, n, c.hc, D, s);
     // MoE half
     sec("o_inject");
     hc_read(mhc, Rm, n, true, x);
     sec("hc_mlp");
-    L::gemv_f32(router, c.n_exp, D, x, n, rlog, s);
+    dense_f32(router, c.n_exp, D, x, n, rlog);
     gpu::route_topk(rlog, n, c.n_exp, c.top_k, c.norm_topk, ridx, rw, s);
-    L::gemv_f32(sh_g, c.I_shared, D, x, n, shg, s);
-    L::gemv_f32(sh_u, c.I_shared, D, x, n, shu, s);
+    dense_f32(sh_g, c.I_shared, D, x, n, shg);
+    dense_f32(sh_u, c.I_shared, D, x, n, shu);
     swiglu_kernel<<<(n * c.I_shared + 255) / 256, 256, 0, s>>>(shg, shu, n * c.I_shared, sha);
-    L::gemv_f32(sh_d, D, c.I_shared, sha, n, shy, s);
+    dense_f32(sh_d, D, c.I_shared, sha, n, shy);
     L::gemv_f32(sh_gate, 1, D, x, n, sg, s);
     sec("router_shared");
     L::fwht128(x, xr, n, D, s);
