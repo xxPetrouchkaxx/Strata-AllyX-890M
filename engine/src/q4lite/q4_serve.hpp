@@ -10,7 +10,7 @@
 //                          image=<path> is refused with ERR image: the picture reader is not built yet.)
 //   stdout, per request:   [RESUME n]  PP <done> <total> <ms> <tok/s> (per prefill chunk)  T <id> (per token)
 //                          STAT prefetch_hit=0 h2d_mb_per_tok=<x> ssd_mb_per_tok=0 decode_tps=<x> prefill_tps=<x>
-//                          DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel|nonfinite> 0 0 <reused> 0 0
+//                          DONE <made> <prompt_tokens> <prompt_ms> <decode_ms> <stop|length|cancel|nonfinite> <drafts_accepted> <drafts_offered> <reused> 0 0
 //   stdin, any time:       STOP (end the running request at the next token / chunk boundary: DONE ... cancel)     QUIT (or EOF: free the GPU and exit)
 //   errors:                ERR <text>   (a bad request line: the engine stays up; a failed forward: ERR forward: ... and exit 1)
 //
@@ -263,8 +263,11 @@ inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng) {
 inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
     const int V = cfg.vocab, max_ctx = cfg.max_ctx;
-    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=0 loop=%d%s%s",
-          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.loop_passes >= 2 ? 1 : 0,
+    std::unique_ptr<SpecDecoder> spec;
+    if (cfg.mtp) { spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k)); spec->configure_ngram_from_env(); }
+    const int ngram_draft_cfg = spec ? spec->ngram_draft : 0;   // INFO ngram=<max drafts of the n-gram drafter> (0 = off)
+    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s ngram=%d images=0 loop=%d%s%s",
+          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", ngram_draft_cfg, cfg.loop_passes >= 2 ? 1 : 0,
           cfg.loop_passes >= 2 ? (" loop_passes=" + std::to_string(cfg.loop_passes)).c_str() : "", cfg.extra_info.c_str());
     proto("READY %d stop", max_ctx);
 
@@ -276,8 +279,6 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
     std::vector<float> lg;
     std::vector<int> cnt;
-    std::unique_ptr<SpecDecoder> spec;
-    if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
     auto is_eos = [&](int t) { return std::find(cfg.eos.begin(), cfg.eos.end(), t) != cfg.eos.end(); };
     while (in.next(line)) {
         if (line == "QUIT") break;
@@ -360,6 +361,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
 
         // ---- decode
         int made = 0;
+        SpecStats sst;   // this request's drafts (MTP + n-gram): DONE reports accepted / offered
         const char* finish = "length";
         const double t1 = now_s();
         while (made < limit) {
@@ -386,7 +388,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                                       if (in.stop.load()) { finish = "cancel"; return false; }
                                       return true;
                                   },
-                                  [&]() { if (in.stop.load()) { finish = "cancel"; return true; } return false; }, nullptr, end, err)) {
+                                  [&]() { if (in.stop.load()) { finish = "cancel"; return true; } return false; }, &sst, end, err)) {
                     proto("ERR mtp: %s", err.c_str());
                     return 1;
                 }
@@ -410,7 +412,10 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         if (std::string(finish) == "nonfinite") { tok.clear(); fed = 0; E.reset(); if (spec) spec->reset(); }   // drop the cached state: the next request reads its prompt from the start
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
-        proto("DONE %d %d %.1f %.1f %s 0 0 %d 0 0", made, T0, prompt_ms, decode_ms, finish, start);
+        if (spec && sst.rounds > 0)
+            std::fprintf(stderr, "q4lite: spec rounds=%ld drafts %ld/%ld accepted (n-gram rounds=%ld %ld/%ld)\n", sst.rounds, sst.drafts_accepted, sst.drafts_offered, sst.ngram_rounds, sst.ngram_accepted,
+                         sst.ngram_offered);
+        proto("DONE %d %d %.1f %.1f %s %ld %ld %d 0 0", made, T0, prompt_ms, decode_ms, finish, sst.drafts_accepted, sst.drafts_offered, start);
         (void)t_req;
     }
     return 0;

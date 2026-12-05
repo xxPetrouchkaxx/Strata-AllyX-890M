@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -594,7 +595,7 @@ bool Q4Mtp::Impl::run_graph(cudaGraphExec_t& ge, int& state, const std::function
 bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std::string& err) {
     Impl& I = *p_;
     cudaStream_t s = I.s;
-    if (N != I.K + 1) { err = "spec: window size does not match K"; return false; }
+    if (N < 2 || N > 16 || N > I.M) { err = "spec: window size out of range (2..16)"; return false; }   // K + 1 for MTP drafts, up to 16 for the n-gram drafter's windows
     auto refresh = [&](cudaStream_t st) -> bool {
         gpu::build_refresh_ids(sd.ids, sd.am, sd.keep, N, I.d_ids, st);
         attn_win_set_pos_dev(I.as, I.win, sd.p0, 0, N, st);
@@ -606,7 +607,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
     if (!I.run_graph(I.gref[N], I.gstate_ref[N], refresh, err)) return false;
     for (int j = 1; j < I.K; ++j)
         if (!I.draft_step(j, err)) return false;
-    gpu::pack_report(sd.keep, sd.am, I.d_dr, I.d_report, s);
+    gpu::pack_report(sd.keep, sd.am, I.d_dr, I.d_report, s, true);
     if (!cu_ok(cudaMemcpyAsync(I.h_report, I.d_report, 16 * sizeof(int), cudaMemcpyDeviceToHost, s), "report D2H", err) || !cu_ok(cudaStreamSynchronize(s), "spec round", err)) return false;
     std::memcpy(rep, I.h_report, 16 * sizeof(int));
     return true;
@@ -730,6 +731,43 @@ bool SpecDecoder::start(const int* ids, int n, int done, int first_tok, std::str
     return mtp_.spec_prime(eng_.pos(), d1, dr_, err);
 }
 
+void SpecDecoder::configure_ngram_from_env() {
+    auto env_int = [](const char* n, int d) { const char* e = std::getenv(n); return e && e[0] ? std::atoi(e) : d; };
+    const char* on = std::getenv("STRATA_Q4_NGRAM");
+    if (on && on[0] == '1' && ngram_draft == 0) ngram_draft = 7;
+    if (on && on[0] == '0') ngram_draft = 0;
+    ngram_draft = std::max(0, std::min(15, env_int("STRATA_Q4_NGRAM_DRAFT", ngram_draft)));
+    ngram_min = std::max(1, env_int("STRATA_Q4_NGRAM_MIN", ngram_min));
+    ngram_max = std::max(ngram_min, env_int("STRATA_Q4_NGRAM_MAX", ngram_max));
+}
+
+int SpecDecoder::ngram_lookup(const std::vector<int>& seq, int min_n, int max_n, int max_draft, int* out, int* match_n) {
+    const int L = static_cast<int>(seq.size());
+    *match_n = 0;
+    if (max_draft <= 0) return 0;
+    for (int n = max_n; n >= min_n; --n) {
+        if (L < n + 1) continue;
+        const int* suf = seq.data() + (L - n);
+        int best = 0, best_at = -1;
+        // the most recent earlier occurrence of the suffix (that is not the suffix itself) with the longest continuation (up to max_draft)
+        for (int st = L - n - 1; st >= 0; --st) {
+            if (seq[st + n - 1] != suf[n - 1] || seq[st] != suf[0]) continue;
+            bool eq = true;
+            for (int i = 1; i + 1 < n && eq; ++i) eq = seq[st + i] == suf[i];
+            if (!eq) continue;
+            const int avail = std::min(max_draft, L - (st + n));
+            if (avail > best) { best = avail; best_at = st + n; }
+            if (best >= max_draft) break;
+        }
+        if (best > 0) {
+            for (int i = 0; i < best; ++i) out[i] = seq[best_at + i];
+            *match_n = n;
+            return best;
+        }
+    }
+    return 0;
+}
+
 bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const SpecSampling& sp, std::mt19937_64& rng, const std::function<bool(int)>& emit,
                          const std::function<bool()>& cancelled, SpecStats* st, DecodeEnd& end, std::string& err) {
     using clk = std::chrono::steady_clock;
@@ -737,40 +775,53 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     const bool sampled = force_host || sp.temperature > 0.0f || sp.has_penalty();
     end = DecodeEnd::Done;
     if (!eng_.window_ok(K + 1)) { end = DecodeEnd::NeedPlain; return true; }
-    int win[16], rep[16];
+    static const int trust_n = [] { const char* e = std::getenv("STRATA_Q4_NGRAM_TRUST"); return e && e[0] ? std::atoi(e) : 4; }();
+    static const bool adapt = [] { const char* e = std::getenv("STRATA_Q4_NGRAM_ADAPT"); return !(e && e[0] == '0'); }();
+    static const bool ng_log = std::getenv("STRATA_Q4_NGRAM_LOG") != nullptr;
+    if (ng_cap_ <= 0 || ng_cap_ > ngram_draft) ng_cap_ = ngram_draft;
+    int win[16], rep[16], ng[16];
     std::vector<float> win_lg, copy;
     std::vector<int> scratch, hist;
-    if (sampled) win_lg.resize(static_cast<size_t>(K + 1) * V);
+    if (sampled) win_lg.resize(static_cast<size_t>(16) * V);
     Dist dist;
     while (made < limit) {
         if (cancelled && cancelled()) { end = DecodeEnd::Cancel; return true; }
         if (eng_.pos() + K + 1 > eng_.opt.max_ctx || limit - made < K + 1) { end = DecodeEnd::NeedPlain; return true; }   // no room, or a window could produce tokens beyond the limit (they would be fed for nothing)
         const auto t0 = clk::now();
+        // ---- the drafts of this round: the n-gram continuation when the recent tokens occurred before (and it is worth a longer window), else the MTP chain
+        int nd = K;
+        bool use_ng = false;
+        if (ngram_draft > 0) {
+            int room = std::min({ng_cap_, limit - made - 1, eng_.opt.max_ctx - eng_.pos() - 1, 15});
+            int mn = 0;
+            const int cnt = room > 0 ? ngram_lookup(seq, ngram_min, ngram_max, room, ng, &mn) : 0;
+            if (cnt > 0 && eng_.window_ok(cnt + 1)) {
+                const bool agree = ng[0] == dr_[0];
+                // agreeing with the MTP's first draft: worth it when it drafts further than MTP; disagreeing: only a long match overrides the MTP
+                use_ng = agree ? cnt > K : (mn >= trust_n && cnt >= 2);
+                if (use_ng) nd = cnt;
+            }
+        }
+        const int N = nd + 1;
         win[0] = seq.back();   // the pending token: emitted and counted, not yet fed
-        for (int j = 0; j < K; ++j) win[1 + j] = dr_[j];
+        for (int j = 0; j < nd; ++j) win[1 + j] = use_ng ? ng[j] : dr_[j];
         int keep = 1, next_tok = -1;
         if (!sampled) {
-            if (!eng_.spec_launch(win, K + 1, err)) return false;
-            if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), K + 1, rep, err)) return false;
+            if (!eng_.spec_launch(win, N, err)) return false;
+            if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N, rep, err)) return false;
             keep = rep[0];
-            if (keep < 1 || keep > K + 1) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
-            next_tok = rep[keep];   // the target's token of window row keep - 1
-            if (st) {
-                for (int j = 0; j <= std::min(keep - 1, K - 1); ++j) st->tried[j]++;
-                for (int j = 0; j < keep - 1; ++j) st->accepted[j]++;
-            }
+            if (keep < 1 || keep > N) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
+            next_tok = rep[9];   // the target's token of window row keep - 1
         } else {
-            if (!eng_.spec_launch(win, K + 1, err, true)) return false;
-            if (!eng_.spec_logits(win_lg.data(), K + 1, err)) return false;
-            // lossless acceptance of the greedy drafts (point-mass proposals): draft d at row j is kept with probability p_j(d); a rejection draws from p_j without d; all kept: a bonus from row K
+            if (!eng_.spec_launch(win, N, err, true)) return false;
+            if (!eng_.spec_logits(win_lg.data(), N, err)) return false;
+            // lossless acceptance of the greedy drafts (point-mass proposals): draft d at row j is kept with probability p_j(d); a rejection draws from p_j without d; all kept: a bonus from the last row
             hist = seq;   // penalties see the tokens up to the row's input
-            for (int j = 0; j < K; ++j) {
+            for (int j = 0; j < nd; ++j) {
                 make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
                 const int d = win[1 + j];
-                if (st) st->tried[j]++;
                 const double u = std::uniform_real_distribution<double>(0, 1)(rng);
                 if (u < dist.prob_of(d)) {
-                    if (st) st->accepted[j]++;
                     ++keep;
                     hist.push_back(d);
                     continue;
@@ -779,18 +830,30 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 break;
             }
             if (next_tok < 0) {
-                make_dist(win_lg.data() + static_cast<size_t>(K) * V, V, sp, hist, copy, scratch, dist);
+                make_dist(win_lg.data() + static_cast<size_t>(nd) * V, V, sp, hist, copy, scratch, dist);
                 next_tok = dist.draw(rng);
             }
             if (!eng_.spec_commit_keep(keep, next_tok, err)) return false;
-            if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), K + 1, rep, err)) return false;
+            if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N, rep, err)) return false;
         }
+        const int acc = keep - 1;
+        if (st) {
+            st->drafts_offered += nd;
+            st->drafts_accepted += acc;
+            if (use_ng) { ++st->ngram_rounds; st->ngram_offered += nd; st->ngram_accepted += acc; }
+            else {
+                for (int j = 0; j <= std::min(acc, K - 1); ++j) st->tried[j]++;
+                for (int j = 0; j < acc; ++j) st->accepted[j]++;
+            }
+        }
+        if (use_ng && adapt) ng_cap_ = acc == nd ? std::min(ngram_draft, ng_cap_ + 2) : std::min(ngram_draft, std::max(K + 1, acc + 2));
+        if (ng_log) std::fprintf(stderr, "ngram: %s nd=%d keep=%d cap=%d ms=%.2f\n", use_ng ? "NG " : "MTP", nd, keep, ng_cap_, std::chrono::duration<double, std::milli>(clk::now() - t0).count());
         eng_.spec_finish(keep);
         mtp_pos_ = eng_.pos();
         for (int j = 0; j < K; ++j) dr_[j] = rep[5 + j];
         if (st) { ++st->rounds; st->verify_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count(); }
         // the tokens of this round: the kept drafts, then the new pending one.  All of them are fed / pending in the engine (so they go to seq), emission stops at the limit or when emit says so.
-        int produced[8], np = 0;
+        int produced[17], np = 0;
         for (int j = 0; j < keep - 1; ++j) produced[np++] = win[1 + j];
         produced[np++] = next_tok;
         for (int i = 0; i < np; ++i) seq.push_back(produced[i]);
@@ -819,6 +882,7 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
     int cur = -1, d[4] = {0, 0, 0, 0}, am[16];
     if (graphs && eng.window_ok(K + 1)) {
         SpecDecoder dec(eng, mtp, K);
+        dec.configure_ngram_from_env();
         for (int done = 0; done < P;) {
             const int n = std::min(maxt, P - done);
             const bool last = done + n == P;
@@ -918,6 +982,7 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
     std::vector<float> lg, copy;
     const int maxt = eng.opt.max_tokens;
     SpecDecoder dec(eng, mtp, K);
+    dec.configure_ngram_from_env();
     dec.force_host = true;
     int cur = -1;
     Dist dist;

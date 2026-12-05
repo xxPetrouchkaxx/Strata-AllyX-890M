@@ -47,9 +47,10 @@ __global__ void select_row_kernel(const float* __restrict__ R, const int* __rest
 __global__ void scalar_sum_kernel(int* dst, const int* a, const int* b, int add) {
     if (threadIdx.x == 0) *dst = *a + (b ? *b : 0) + add;
 }
-__global__ void pack_report_kernel(const int* keep, const int* am, const int* dr, int* report) {
+__global__ void pack_report_kernel(const int* keep, const int* am, const int* dr, int* report, int with_next) {
     const int i = threadIdx.x;
     if (i == 0) report[0] = *keep;
+    if (i == 0 && with_next) report[9] = am[*keep - 1];
     if (i < 4) report[1 + i] = am[i];
     if (i < 3) report[5 + i] = dr[i];
 }
@@ -67,6 +68,6 @@ void ple_hist_commit(const float* gvn, float* hist, float* scratch, const int* k
 void build_refresh_ids(const int* win, const int* am, const int* keep, int n, int* out, cudaStream_t s) { refresh_ids_kernel<<<1, 32, 0, s>>>(win, am, keep, n, out); }
 void select_row(const float* R, const int* keep, int n, int HD, float* out, cudaStream_t s) { select_row_kernel<<<(HD + 255) / 256, 256, 0, s>>>(R, keep, n, HD, out); }
 void scalar_sum(int* dst, const int* a, const int* b, int add, cudaStream_t s) { scalar_sum_kernel<<<1, 32, 0, s>>>(dst, a, b, add); }
-void pack_report(const int* keep, const int* am, const int* dr, int* report, cudaStream_t s) { pack_report_kernel<<<1, 32, 0, s>>>(keep, am, dr, report); }
+void pack_report(const int* keep, const int* am, const int* dr, int* report, cudaStream_t s, bool with_next) { pack_report_kernel<<<1, 32, 0, s>>>(keep, am, dr, report, with_next ? 1 : 0); }
 
 }  // namespace strata::q4lite::gpu

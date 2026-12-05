@@ -31,6 +31,8 @@ struct SpecStats {
     long emitted = 0;                 // tokens produced (including the first one)
     long accepted[4] = {0, 0, 0, 0};  // accepted[j]: rounds in which draft j + 1 was accepted (all earlier ones too)
     long tried[4] = {0, 0, 0, 0};     // tried[j]: rounds in which draft j + 1 was compared (all earlier ones accepted)
+    long drafts_offered = 0, drafts_accepted = 0;   // all draft tokens put into verify windows / accepted by the target (MTP + n-gram)
+    long ngram_rounds = 0, ngram_offered = 0, ngram_accepted = 0;   // the n-gram (prompt-lookup) drafter's share
     double verify_ms = 0, mtp_ms = 0, total_ms = 0, launch_ms = 0;   // graph mode: GPU time of the window + commit graphs (incl. the PLE gather idle), of the drafter graphs, host time of spec_launch
 };
 
@@ -106,6 +108,13 @@ public:
     enum class DecodeEnd { Done, Stopped, Cancel, NeedPlain };
     SpecDecoder(Q4Engine& e, Q4Mtp& m, int K);
     bool force_host = false;               // the host-accept cycle even for greedy requests (tests)
+    // N-gram / prompt-lookup drafter (lossless: its drafts go through the same verify window and greedy / sampled acceptance as the MTP ones).  When the last
+    // ngram_min..ngram_max tokens of the sequence (prompt + output) occurred earlier, the tokens that followed that occurrence (up to ngram_draft) are the drafts of the
+    // round; otherwise the MTP drafts (K).  ngram_draft = 0: off.  Env: STRATA_Q4_NGRAM=1 (on), STRATA_Q4_NGRAM_DRAFT / _MIN / _MAX.
+    int ngram_draft = 0, ngram_min = 3, ngram_max = 5;
+    void configure_ngram_from_env();
+    // the drafts of the n-gram lookup for the history seq (the pending token included): count (0 = no match), up to max_draft ids in out; *match_n = the matched suffix length
+    static int ngram_lookup(const std::vector<int>& seq, int min_n, int max_n, int max_draft, int* out, int* match_n);
     void reset();                          // the engine was reset: the drafter starts empty
     void resume_at(int start);             // a request resumes at position `start` of the resident state: keeps the drafter when it covers exactly that, else resets it
     bool chunk(const int* ids, int n, int done, int next_tok, std::string& err);
@@ -119,6 +128,7 @@ private:
     int K_;
     int dr_[4] = {0, 0, 0, 0};
     int mtp_pos_ = 0;
+    int ng_cap_ = 0;   // adaptive n-gram draft length (shrinks after rejections, grows after full acceptance)
 };
 
 }  // namespace strata::q4lite

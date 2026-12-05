@@ -106,6 +106,16 @@ std::vector<int> parse_ids(const std::string& s) {
     return v;
 }
 
+// flags that map onto env knobs: an explicit environment value wins
+void set_env_once(const char* name, const char* val) {
+    if (std::getenv(name)) return;
+#ifdef _WIN32
+    _putenv_s(name, val);
+#else
+    setenv(name, val, 0);
+#endif
+}
+
 bool parse_args(int argc, char** argv, Opts& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -133,6 +143,8 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--mtp") o.mtp = next();
         else if (a == "--spec") o.spec = std::atoi(next());
         else if (a == "--spec-eager") o.spec_eager = true;
+        else if (a == "--ngram-spec") set_env_once("STRATA_Q4_NGRAM", "1");                 // n-gram / prompt-lookup drafts chained with the MTP drafter (q4_mtp.hpp SpecDecoder)
+        else if (a == "--ngram-draft") { set_env_once("STRATA_Q4_NGRAM", "1"); set_env_once("STRATA_Q4_NGRAM_DRAFT", next()); }
         else if (a == "--spec-host") o.spec_host = true;   // the host-accept (sampling) cycle even for temperature 0: the test of the sampling path
         else if (a == "--mtp-vocab") o.mtp_vocab = std::atoi(next());
         else if (a == "--mtp-screen") o.mtp_screen = true;
@@ -430,7 +442,9 @@ int main(int argc, char** argv) {
                         o.spec, st.emitted, st.rounds, st.rounds ? (st.emitted - 1.0) / st.rounds : 0.0, st.total_ms / 1000.0, (st.emitted - 1) / std::max(1e-9, st.total_ms / 1000.0),
                         st.rounds ? st.verify_ms / st.rounds : 0.0, st.rounds ? st.mtp_ms / st.rounds : 0.0, st.rounds ? st.launch_ms / st.rounds : 0.0, sp, same ? "IDENTICAL" : "DIFFERENT");
             if (!same) std::printf(" (first difference at token %zu: plain %d, spec %d)", first_diff, first_diff < out.size() ? out[first_diff] : -1, first_diff < sout.size() ? sout[first_diff] : -1);
-            std::printf("\n  acceptance per step:");
+            if (st.ngram_rounds) std::printf("\n  n-gram rounds %ld: drafts %ld/%ld accepted (%.3f); all drafts %ld/%ld", st.ngram_rounds, st.ngram_accepted, st.ngram_offered,
+                                             st.ngram_offered ? double(st.ngram_accepted) / st.ngram_offered : 0.0, st.drafts_accepted, st.drafts_offered);
+            std::printf("\n  acceptance per step (MTP rounds):");
             for (int j = 0; j < o.spec; ++j) std::printf(" step%d %.3f (%ld/%ld)", j + 1, st.tried[j] ? double(st.accepted[j]) / st.tried[j] : 0.0, st.accepted[j], st.tried[j]);
             std::printf("\n");
             if (plist.size() == 1) {
