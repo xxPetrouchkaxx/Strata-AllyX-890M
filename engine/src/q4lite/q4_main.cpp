@@ -269,8 +269,17 @@ int main(int argc, char** argv) {
     strata::kernels::PleTable ple;
     if (!o.ple.empty()) {
         strata::kernels::PleIoOptions io;
+        {   // the prompt's PLE rows (16 random 4 KiB reads a token): through the OS file cache on Windows by default -- unbuffered reads cap at ~5k IOPS on
+            // a BitLocker'd NVMe (XboxAllyX: 1.9 s of SSD wait per 1024-token chunk), cached overlapped ones run ~100k IOPS.  STRATA_Q4_PLE_OSCACHE=0 / 1 forces it.
+            const char* e = std::getenv("STRATA_Q4_PLE_OSCACHE");
+#if defined(_WIN32)
+            io.os_cache = !(e && e[0] == '0');
+#else
+            io.os_cache = e && e[0] == '1';
+#endif
+        }
         if (!ple.open(o.ple, err, io)) { std::fprintf(stderr, "PLE open: %s\n", err.c_str()); return 1; }
-        std::printf("PLE table %s: %llu rows\n", ple.format(), static_cast<unsigned long long>(ple.rows()));
+        std::printf("PLE table %s: %llu rows%s\n", ple.format(), static_cast<unsigned long long>(ple.rows()), io.os_cache ? " (reads through the OS file cache)" : "");
     }
     EngineOptions eo;
     eo.max_tokens = o.max_tokens;
@@ -406,7 +415,7 @@ int main(int argc, char** argv) {
                 done += n;
             }
             const double pf = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            if (eo.profile) eng.profile_report(true);
+            if (eo.profile) std::printf("prefill profile (prompt %zu, %zu tokens, %d-token chunks; sections synced):\n%sPLE io: %s\n", pi, ids.size(), o.max_tokens, eng.profile_report(true).c_str(), o.ple.empty() ? "-" : ple.io_report().c_str());
             auto t1 = std::chrono::steady_clock::now();
             for (int g = 0; g < o.gen; ++g) {
                 out.push_back(cur);

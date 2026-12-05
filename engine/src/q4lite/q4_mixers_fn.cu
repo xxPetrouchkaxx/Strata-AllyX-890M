@@ -9,6 +9,7 @@
 #include "q4_mixers.hpp"
 #include "q4_router.hpp"
 #include "q4_kv_elastic.hpp"
+#include "q4_prof.hpp"
 
 #include "ling32_kernels.hpp"
 
@@ -229,6 +230,7 @@ public:
             L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
             L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
         }
+        prof_sec("gdn_proj_in(qkv,z,a,b)");
         if (verify_mode_ && N <= kGdnVerifyMax) {
             if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
             g.pending = true;
@@ -238,8 +240,10 @@ public:
             if (!gdn_run(gs_, g.w, g.st, gsc_, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
             pos_[il] = pos0 + N;
         }
+        prof_sec("gdn_recurrence");
         L::fwht128(pj_y_, pj_r_, N, c.val_dim(), s);   // out_proj is stored in the FWHT-128 domain on K
         gemv_dense(W.out, pj_r_, N, y, D_, s);
+        prof_sec("gdn_proj_out");
         return true;
     }
 
@@ -257,12 +261,15 @@ public:
         gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s);
         gemv_dense(W.v, xr, N, pj_v_, c.kv_dim(), s);
         gemv_dense(W.ix_qk, xr, N, pj_ix_, as_.ix_width(), s);
+        prof_sec("attn_proj_qkv_ix");
         const bool vm = verify_mode_ && N <= kAttnVerifyMax;
         if (verify_mode_ && !vm) { err = "attn: a verify window holds at most 16 tokens"; return false; }
         if (!attn_run(as_, a.w, a.st, asc_, pj_q_, pj_k_, pj_v_, pj_ix_, N, pos0, pj_o_, s, err, opt_, vm ? &a.vb : nullptr)) return false;
         if (vm) { a.pending = true; pending_n_[il] = N; } else pos_[il] = pos0 + N;
+        prof_sec("attn_core+indexer");
         L::fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, N, y, D_, s);
+        prof_sec("attn_proj_o");
         return true;
     }
 

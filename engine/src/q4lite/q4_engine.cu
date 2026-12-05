@@ -8,6 +8,7 @@
 #include "q4_moe.hpp"
 #include "q4_router.hpp"
 #include "q4_spec.hpp"
+#include "q4_prof.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/kernels/ngram.hpp"
 
@@ -316,10 +317,10 @@ std::string Q4Engine::profile_report(bool reset) {
     for (auto& kv : prof_ms_) tot += kv.second;
     char b[160];
     for (auto& kv : prof_ms_) {
-        std::snprintf(b, sizeof b, "  %-18s %8.3f ms/call  %5.1f %%\n", kv.first.c_str(), kv.second / std::max(1, prof_calls_), tot > 0 ? 100.0 * kv.second / tot : 0.0);
+        std::snprintf(b, sizeof b, "  %-22s %10.1f ms total %9.3f ms/call  %5.1f %%\n", kv.first.c_str(), kv.second, kv.second / std::max(1, prof_calls_), tot > 0 ? 100.0 * kv.second / tot : 0.0);
         r += b;
     }
-    std::snprintf(b, sizeof b, "  total %.3f ms/call over %d calls\n", tot / std::max(1, prof_calls_), prof_calls_);
+    std::snprintf(b, sizeof b, "  total %.1f ms (%.3f ms/call over %d calls)\n", tot, tot / std::max(1, prof_calls_), prof_calls_);
     r += b;
     if (reset) { prof_ms_.clear(); prof_calls_ = 0; }
     return r;
@@ -358,6 +359,17 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         tprev = std::chrono::steady_clock::now();
     };
     ++prof_calls_;
+    // STRATA_Q4_PROFILE: the mixers' sections (q4_prof.hpp) book into the same map; the hook lives for this call only
+    struct HookGuard {
+        bool on;
+        explicit HookGuard(bool o, std::function<void(const char*)>* f) : on(o) {
+            if (on) { prof_hook().ctx = f; prof_hook().fn = [](void* c, const char* n) { (*static_cast<std::function<void(const char*)>*>(c))(n); }; }
+        }
+        ~HookGuard() { if (on) { prof_hook().fn = nullptr; prof_hook().ctx = nullptr; } }
+    };
+    std::function<void(const char*)> sec_fn = [&](const char* n) { sec(n); };
+    HookGuard hook_guard(opt.profile && !I.win_req, &sec_fn);
+    if (opt.profile) tprev = std::chrono::steady_clock::now();
     if (!m_->embed.p && !m_->h_embed) { err = "embed_tokens is neither on the device nor on the host"; return false; }
     if (!cu_ok(cudaMemcpyAsync(I.d_ids, ids, N * sizeof(int), cudaMemcpyHostToDevice, s), "ids H2D", err)) return false;
     if (!m_->embed.p) {   // host-resident embedding table: gather the rows of the N tokens
@@ -411,18 +423,20 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const bool fused_router = !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, N);
         if (!fused_router) L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
         if (two) cudaEventRecord(I.ev_join, s2);
+        if (opt.profile) sec("moe_shared_expert");
         if (fused_router) {
             gpu::router_fused(e.gate, I.x, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, N, I.rlog, I.sg, I.ridx, I.rw, I.rctr, st);   // router + shared-expert gate dot + softmax/top-k in one launch
         } else {
             L::gemv_f32(e.gate, c.n_exp, D, I.x, N, I.rlog, st);
             gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, st);
         }
-        if (opt.profile) sec("router_shared");
+        if (opt.profile) sec("moe_router");
         if (m_->stager && !m_->stager->stage(il, N * c.top_k, I.ridx, st, stage_err) && stage_err.empty()) stage_err = "expert staging failed";   // the SSD tier: the selected experts become addressable
         moe_routed(*m_, I.moe, opt.moe_tc_min_n, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st);
         if (opt.profile) sec("moe_routed");
         if (two) cudaStreamWaitEvent(st, I.ev_join, 0);
         gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, st);
+        if (opt.profile) sec("moe_merge");
     };
     auto f_final = [&](cudaStream_t st) {
         f_hc_read(m_->mixer, false, st);
@@ -438,10 +452,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             I.ple_host.swap(I.pre_host);   // gathered during the previous chunk
         } else {
             I.hash.rows(ids, N, I.ple_ctx, I.ple_rows.data());
+            sec("ple_hash(host)");
             if (!I.ple->gather_batch(I.ple_rows.data(), static_cast<size_t>(N), I.ple_host.data(), err)) { err = "PLE gather: " + err; ok = false; return; }
         }
         I.pre_valid = false;
+        sec("ple_ssd_gather(host)");
         if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) { ok = false; return; }
+        sec("ple_h2d");
     };
     auto f_ple = [&](int il, cudaStream_t st) {
         const Layer& Ly = m_->layers[il];
@@ -630,6 +647,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 
     // ---- generic path (prefill, verify batches, capture, profile)
     if (I.gdn_pos_dirty) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }
+    sec("ids_embed_h2d");
     f_embed(s);
     capture(-1, "embed", I.x, D);
     sec("embed");
@@ -642,19 +660,19 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             f_ple(il, s);
             capture(il, "after_ple", I.h, HD);
         }
-        sec("ple");
+        sec("ple_proj(gpu)");
         f_hc_read(Ly.hc_attn, true, s);
-        sec("hc_pre");
+        sec("hc_read");
         capture(il, "attn_x", I.x, D);
         const bool okm = Ly.is_full ? I.mix->attn(il, I.x, I.xr, N, pos_, I.y, s, err) : I.mix->gdn(il, I.x, I.xr, N, pos_, I.y, s, err);
         if (!okm) return false;
         if (loop_run) I.loop->lora_add(0, loop_pass, il, I.x, I.y, N, s);   // the owner's Loop: attn LoRA on the token mixer's output
         capture(il, "mixer_y", I.y, D);
-        sec(Ly.is_full ? "attn" : "gdn");
+        sec(Ly.is_full ? "attn_other" : "gdn_other");
         f_inject(s);
         capture(il, "h_attn", I.h, HD);
         f_hc_read(Ly.hc_mlp, false, s);
-        sec("hc_pre");
+        sec("hc_read");
         capture(il, "mlp_x", I.x, D);
         f_moe(il, s);
         if (!stage_err.empty()) { err = stage_err; return false; }
@@ -672,6 +690,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
         f_inject(s);
         capture(il, "h_out", I.h, HD);
+        sec("hc_inject");
         return true;
     };
     if (!loop_run) {
@@ -719,7 +738,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         I.hint.clear();
     }
     capture(c.n_layers, "mixer_out", I.x, D);
-    sec("hc_final");
+    sec("hc_final_head");
     if (n_logits > 0 && logits) {
         logits->resize(static_cast<size_t>(n_logits) * c.V);
         if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
