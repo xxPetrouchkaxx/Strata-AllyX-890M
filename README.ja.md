@@ -1,0 +1,124 @@
+# Strata for ROG Xbox Ally X (Radeon 890M / gfx1150) — Qwen4-35B-A3B Optimization
+
+<p align="center"><a href="README.md">English</a> | <b>日本語</b> | <a href="README_UPSTREAM.md">Upstream README</a></p>
+
+![Qwen4-35B-A3B on ROG Xbox Ally X](docs/images/hero_allyx_qwen4.jpg)
+
+**ROG Xbox Ally X（Ryzen AI Z2 Extreme / Radeon 890M `gfx1150` / 24GB LPDDR5X-8000）** 上で、35B MoE + 20B PLE + 2B MTP 構成の **Qwen4-35B-A3B** を実用爆速かつ長文コンテクストで動かすための AMD HIP 最適化フォークです。
+
+- **2K Prefill + MTP**: **`426.2 tok/s`**（`4.69 s` — `llama.cpp` Vulkan 比 **5.9×**、初期 `strata-q4-lite` 比 **2.7×**）
+- **コード編集 Decode**: **`45.8 tok/s`**（最大 `47.6 tok/s` — N-gram + MTP K=2 ハイブリッド投機、完全ロスレス）
+- **長文コンテクスト**: **`256K` 常用プリセット / 最大 `320K` 起動検証済**（`--kv int8`・全 10,240 エキスパート VRAM 常駐、28K 入力でも `340.8 tok/s`・Needle 正答率 **4/4 = 100%**）
+- **日本語品質**: GPU ロジットマスク（22,248 トークン）で非 JIS 簡体字混入を **0 文字** に抑制（速度低下約 `0.1%`）
+- **精度劣化ゼロ**: 標準 64K `fp16`（最適化 OFF）との 6 分野比較で推論精度一致（**5/6 vs 5/6**、8K Prefill **1.96× 高速化**）
+
+---
+
+## ベンチマーク結果
+
+### 1. 速度最適化の推移（64K ctx・Greedy `temp=0.0`）
+
+![Speed Optimization Benchmark](docs/images/benchmark_speed_card.png)
+
+### 2. 256K `int8` 長文ベンチマーク & 6分野推論精度検証
+
+![Long-Context & 6-Domain Eval](docs/images/benchmark_longctx_eval_card.png)
+
+---
+
+## 標準 `strata-q4-lite` からの 6 つの最適化（すべて完全ロスレス検証済）
+
+| # | コミット | 環境変数 / 設定 | 内容 | 効果（実測） |
+| :--- | :--- | :--- | :--- | :--- |
+| 1 | `c77f1aa` | `STRATA_Q4_NGRAM=1` | ロスレス N-gram / プロンプト参照ドラフタを MTP K=2 と連結 | コード編集 Decode **`45.8 tok/s`**（最大 `47.6 tok/s`） |
+| 2 | `d07ea21` | デフォルト有効 / `STRATA_Q4_PROFILE=1` | Windows OS ファイルキャッシュ経由の Q8_0 PLE SSD 読込 + 詳細プロファイラ | 2K PLE I/O **`3,748 → 179 ms`（20.9×）** |
+| 3 | `5250f58` | デフォルト有効 | Hyper-connection 読込を 11→4 HIP launch に統合 + `gfx11` packed LDS WMMA | Hyper-conn **`1,781 → 718 ms`（2.5×）** |
+| 4 | `4fb53e7` | `STRATA_Q4_HIPBLAS=1` / `STRATA_Q4_BAN_TOKENS` | Prefill Dense 射影の `hipBLASLt` 化 + GPU 簡体字ロジットマスク（22,248 ID） | Dense **`3,287 → 1,074 ms`（3.1×）**・簡体字 **0 文字** |
+| 5 | `fbc904f` | `STRATA_Q4_MTP_HIPBLAS=1` | MTP Prefill Dense 射影にも `hipBLASLt`（`gpu::blas_dense_f32`）を適用 | 2K `prefill+mtp` **`7.20 → 6.52 s`** |
+| 6 | `fb7e523` | `STRATA_Q4_GDN_WMMA=1` + `STRATA_Q4_MOE_TC_MODE=4` | 30層 GDN recurrence を `gfx11` wave32 チャンク WMMA 化 + MoE 単一パス FP16 WMMA | GDN **`1,314 → 218 ms`（6.0×）**・MoE **`1.45×`**・総計 **`4.69 s (426.2 tok/s)`** |
+
+※ すべての最適化で 2K / LRU / コード編集プロンプトの greedy 出力（`temp=0.0`）が **64/64 トークン完全一致（IDENTICAL）** することを確認済みです。
+
+---
+
+## 3 種類の VRAM/RAM プリセットと起動方法
+
+`scripts/allyx/start_strata_qwen4.ps1` に、BIOS の VRAM 割り当て設定（16GB/8GB・14GB/10GB）に合わせた 3 つのプリセットを用意しています。
+
+| プリセット | 推奨 VRAM / RAM | コンテクスト上限 | KV キャッシュ / Pack | 用途 |
+| :--- | :--- | :--- | :--- | :--- |
+| **`Server16G`**（既定） | 16GB / 8GB | **256K** (`262,144`) ※320K 可 | `int8` / `NO_PACK=1` | 長文読解・ローカル LLM サーバー常用 |
+| **`Hybrid14G`** | 14GB / 10GB | **128K** (`131,072`) | `int8` / `NO_PACK=1` | Windows RAM に余裕を持たせつつ 128K 対応 |
+| **`Fast64K`** | 16GB / 8GB | **64K** (`65,536`) | `fp16` / `Packed S8 ON` | 64K 以内の短〜中文でピーク速度重視 |
+
+### 起動コマンド（Windows PowerShell）
+
+```powershell
+# 16GB/8GB プリセット（256K / int8 KV）
+.\scripts\allyx\start_strata_qwen4.ps1 -Preset Server16G -QuietGPU
+
+# 14GB/10GB プリセット（128K / int8 KV）
+.\scripts\allyx\start_strata_qwen4.ps1 -Preset Hybrid14G -QuietGPU
+
+# 64K 最速プリセット（64K / fp16 KV）
+.\scripts\allyx\start_strata_qwen4.ps1 -Preset Fast64K -QuietGPU
+```
+
+- `-QuietGPU` を付けると、iGPU とメモリを取り合う常駐アプリを検出し、Windows 電源プランを自動的に **Turbo** へ切り替えます（終了時に元のプランへ復元）。
+- 簡体字抑制をオフにしたい場合は `-AllowChinese` を指定してください。
+
+---
+
+## 256K `int8` 長文ベンチマーク（Needle-in-a-Haystack）
+
+| 入力トークン数 | Prefill 速度 | Prefill 時間 | Decode 速度 | Needle 正答 |
+| :--- | :--- | :--- | :--- | :--- |
+| 1,851 tok | **415.4 tok/s** | 4.46 s | 15.7 tok/s | 正解 |
+| 7,095 tok | **389.4 tok/s** | 18.22 s | 16.4 tok/s | 正解 |
+| 14,090 tok | **370.7 tok/s** | 38.01 s | 23.7 tok/s | 正解 |
+| 28,073 tok | **340.8 tok/s** | 82.37 s | 21.6 tok/s | 正解 |
+
+---
+
+## 6 分野推論精度検証 & モデル量子化差
+
+### 1. Ally X 最適化（256K `int8`）vs 標準ベースライン（64K `fp16`）
+
+同一モデル（`Compact.strata`）・`temperature=0.0` での実測比較（再現スクリプト：`scripts/allyx/run_longctx_and_eval.py`）：
+
+| 分野 | Ally X 最適化 (256K int8) | 標準ベースライン (64K fp16) | Prefill 速度比 | 非 JIS 簡体字 (最適化 / 標準) |
+| :--- | :--- | :--- | :--- | :--- |
+| 数学・多段階計算 | **PASS** (`249.2` / `24.2 tok/s`) | **PASS** (`166.4` / `23.9 tok/s`) | **1.50×** | 0 / 0 |
+| 論理推論※ | FAIL (`209.4` / `21.2 tok/s`) | FAIL (`157.0` / `18.1 tok/s`) | **1.33×** | 0 / 0 |
+| コーディング (Python) | **PASS** (`222.3` / `21.6 tok/s`) | **PASS** (`163.4` / `20.5 tok/s`) | **1.36×** | 0 / 0 |
+| 日本語長文読解 (7.1K) | **PASS** (**`375.4`** / `18.9 s`) | **PASS** (`191.2` / `37.1 s`) | **1.96×** | 0 / 0 |
+| 医療専門解説 (SGLT2) | **PASS** (`162.8` / `15.7 tok/s`) | **PASS** (`141.6` / `14.7 tok/s`) | **1.15×** | **0 / 3 (`酮摄酮`)** |
+| 構造化出力 (JSON厳密) | **PASS** (`195.0` / `23.1 tok/s`) | **PASS** (`144.7` / `24.0 tok/s`) | **1.35×** | 0 / 0 |
+
+※ 論理推論は双方とも丁寧な解説が `max_tokens=384` 上限に到達し途中打ち切りになったための FAIL であり、最適化による劣化ではありません。
+
+### 2. モデル量子化（`Compact.strata` vs BF16 標準）による精度差
+
+出典：[strata-engine/Qwen4-35B-A3B-Strata README](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/raw/main/README.md)（36 プロンプト / 5,760 トークン）
+
+| モデル版 | サイズ | 次トークン一致率 | Top-5 一致率 | 高確信語(`p≥90%`)変動 | KL ドリフト |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Ultra | 28.08 GB | 97.622% | 100.000% | 0.04% | 0.0134 |
+| Balanced | 22.64 GB | 96.788% | 99.983% | 0.13% | 0.0266 |
+| **Compact (Ally X)** | **11.49 GB** | **89.288%** | **99.514%** | **3.69%** | **0.2131** |
+
+---
+
+## 検証環境 & モデル構成
+
+- **ハードウェア**: ROG Xbox Ally X（AMD Ryzen AI Z2 Extreme / Radeon 890M `gfx1150` RDNA 3.5 16 CUs / 24GB LPDDR5X-8000 / 1TB PCIe 4.0 NVMe SSD）
+- **OS**: Windows 11 Home（電源プラン: Turbo）
+- **モデル**:
+  - `Qwen4-35B-A3B-Compact.strata`（`10.70 GiB` — Trunk `2.11 GiB` + 10,240 Experts `8.00 GiB`）
+  - `Qwen4-35B-A3B-MTP.strata`（`357.8 MiB`）
+  - `Qwen4-35B-A3B-engram-Q8_0.gguf_file`（`20.26 GiB` — SSD 上・OS ファイルキャッシュ経由）
+- **日本語簡体字抑制リスト**: `scripts/allyx/ban_tokens_zh.txt`（JIS X 0213 外 CJK + 中国語固有表現 22,248 トークン）
+
+## 謝辞・ライセンス
+
+本リポジトリは [Niko1221/Strata](https://github.com/Niko1221/Strata) をベースにしたフォークであり、元の **MIT License**（[`LICENSE`](LICENSE)）を継承しています。上流のビルド手順・全体ドキュメントは [`README_UPSTREAM.md`](README_UPSTREAM.md) を参照してください。
