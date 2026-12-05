@@ -4,7 +4,7 @@
 
 ![Qwen4-35B-A3B on ROG Xbox Ally X](docs/images/hero_allyx_qwen4.jpg)
 
-**ROG Xbox Ally X（Ryzen AI Z2 Extreme / Radeon 890M `gfx1150` / 24GB LPDDR5X-8000）** 上で、35B MoE + 20B PLE + 2B MTP 構成の **Qwen4-35B-A3B** を実用爆速かつ長文コンテクストで動かすための AMD HIP 最適化フォークです。
+**ROG Xbox Ally X（Ryzen AI Z2 Extreme / Radeon 890M `gfx1150` / 24GB LPDDR5X-8000）** 上で、35B MoE + 20B PLE + 2B MTP 構成の **Qwen4-35B-A3B** を実用的な速度と長文コンテクストで動かすための AMD HIP 最適化フォークです。
 
 - **2K Prefill + MTP**: **`426.2 tok/s`**（`4.69 s` — `llama.cpp` Vulkan 比 **5.9×**、初期 `strata-q4-lite` 比 **2.7×**）
 - **コード編集 Decode**: **`45.8 tok/s`**（最大 `47.6 tok/s` — N-gram + MTP K=2 ハイブリッド投機、完全ロスレス）
