@@ -14,6 +14,7 @@
 #include <mutex>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace strata::ling32::gpu {
 int g_w2_nt = [] { const char* e = std::getenv("STRATA_L32_W2_NT"); return e ? std::atoi(e) : 0; }();
@@ -480,6 +481,90 @@ __global__ void __launch_bounds__(128) gemv_s8p1_kernel(const int8_t* __restrict
 #if defined(STRATA_USE_HIP)
 const void* w2_split_acts(const float* x, size_t rows_n, int K, int mode, cudaStream_t s, size_t* dl, size_t* dm) {
     return (mode & 1) ? w2_split_impl<1>(x, rows_n, K, s, dl, dm) : w2_split_impl<0>(x, rows_n, K, s, dl, dm);
+}
+// gfx11 + tc mode 2: the packed kernels (STRATA_L32_HC_PACK=0: the w2_core kernels); the repack scratch is the caller's (no allocation here)
+static bool w2p11_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_L32_HC_PACK");
+        if (e && e[0] == '0') return false;
+        int dev = 0;
+        cudaDeviceProp dp{};
+        return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&dp, dev) == cudaSuccess && std::strncmp(dp.gcnArchName, "gfx11", 5) == 0;
+    }();
+    return on && g_tc_mode == 2;
+}
+// repack W (rows x K, S8_K) into the gfx11 fragment layout: q at qd, the scales at ed
+static void w2p11_pack(const uint8_t* W, int rows, int K, uint8_t* qd, float* ed, cudaStream_t s) {
+    const int nwt = (rows + 31) / 32, nsb = K >> 8;
+    w2p11_pack_q_kernel<<<static_cast<unsigned>((static_cast<size_t>(nwt) * nsb * 512 + 255) / 256), 256, 0, s>>>(W, rows, nsb, nwt, qd);
+    w2p11_pack_eff_kernel<<<static_cast<unsigned>((static_cast<size_t>(nwt) * nsb * 128 + 255) / 256), 256, 0, s>>>(W, rows, nsb, nwt, ed);
+}
+static int w2p11_env(const char* name, int dflt) { const char* e = std::getenv(name); return e && e[0] ? std::atoi(e) : dflt; }
+template <int NT>
+static void w2p11s_dual_nw(int nw, const uint8_t* q, const float* e, int nwa, int nwb, int rows_a, float* out_a, int stride_a, int rows_b, float* out_b, int stride_b, int K, const __half* xh, const __half* xl,
+                           const float* isc, int N, cudaStream_t s) {
+    const unsigned ty = static_cast<unsigned>((N + 16 * NT - 1) / (16 * NT));
+    switch (nw) {
+    case 3: gemm_w2p11s_dual_kernel<NT, 3><<<dim3((nwa + nwb + 2) / 3, ty), 96, 0, s>>>(q, e, nwa, nwb, rows_a, out_a, stride_a, rows_b, out_b, stride_b, K, xh, xl, isc, N); break;
+    case 4: gemm_w2p11s_dual_kernel<NT, 4><<<dim3((nwa + nwb + 3) / 4, ty), 128, 0, s>>>(q, e, nwa, nwb, rows_a, out_a, stride_a, rows_b, out_b, stride_b, K, xh, xl, isc, N); break;
+    default: gemm_w2p11s_dual_kernel<NT, 9><<<dim3((nwa + nwb + 8) / 9, ty), 288, 0, s>>>(q, e, nwa, nwb, rows_a, out_a, stride_a, rows_b, out_b, stride_b, K, xh, xl, isc, N); break;
+    }
+}
+template <int MODE>
+static void w2_hc_dual_launch(const uint8_t* Wa, int rows_a, float* out_a, int stride_a, const uint8_t* Wb, int rows_b, float* out_b, int stride_b, int K, const __half* xh, const __half* xl, const float* isc, int N, cudaStream_t s) {
+    const int nba = (rows_a + kW2Rows * kW2Waves - 1) / (kW2Rows * kW2Waves), nbb = Wb ? (rows_b + kW2Rows * kW2Waves - 1) / (kW2Rows * kW2Waves) : 0;
+    if (g_w2_nt >= 4) gemm_sk_w2_dual_kernel<8, MODE, 4><<<dim3(nba + nbb, (N + 63) / 64), 128, 0, s>>>(Wa, rows_a, nba, out_a, stride_a, Wb, rows_b, out_b, stride_b, K, xh, xl, isc, N);
+    else gemm_sk_w2_dual_kernel<8, MODE, 2><<<dim3(nba + nbb, (N + kW2Tok - 1) / kW2Tok), 128, 0, s>>>(Wa, rows_a, nba, out_a, stride_a, Wb, rows_b, out_b, stride_b, K, xh, xl, isc, N);
+}
+bool w2_hc_dual(const uint8_t* Wa, int code_a, int rows_a, float* out_a, int stride_a, const uint8_t* Wb, int code_b, int rows_b, float* out_b, int stride_b, int K, const void* xh, const void* xl, const float* isc,
+                int N, void* scratch, size_t scratch_bytes, cudaStream_t s) {
+    if (code_a != 8 || (Wb && code_b != 8) || (K & 255) || (g_tc_mode & 1)) return false;
+    const __half *h = static_cast<const __half*>(xh), *l = static_cast<const __half*>(xl);
+    if (w2p11_on()) {   // down and inject packed back to back: one matrix of nwa + nwb wave tiles
+        const int nwa = (rows_a + 31) / 32, nwb = Wb ? (rows_b + 31) / 32 : 0, nsb = K >> 8;
+        const size_t qbytes = static_cast<size_t>(nwa + nwb) * nsb * kW2P11Tile;
+        uint8_t* scr = static_cast<uint8_t*>(scratch);
+        if (scr && qbytes + static_cast<size_t>(nwa + nwb) * nsb * 128 * sizeof(float) <= scratch_bytes) {
+            float* e = reinterpret_cast<float*>(scr + qbytes);
+            w2p11_pack(Wa, rows_a, K, scr, e, s);
+            if (Wb) w2p11_pack(Wb, rows_b, K, scr + static_cast<size_t>(nwa) * nsb * kW2P11Tile, e + static_cast<size_t>(nwa) * nsb * 128, s);
+            static const int nt = w2p11_env("STRATA_L32_HC_NT_DOWN", 1), nw = w2p11_env("STRATA_L32_HC_NW_DOWN", 9);   // gfx1150: 16 tokens x all 9 wave tiles per block (2K prompt: 254 ms vs 314 for 32 x 9, 282 for 32 x 4)
+            if (nt == 1) w2p11s_dual_nw<1>(nw, scr, e, nwa, nwb, rows_a, out_a, stride_a, rows_b, out_b, stride_b, K, h, l, isc, N, s);
+            else w2p11s_dual_nw<2>(nw, scr, e, nwa, nwb, rows_a, out_a, stride_a, rows_b, out_b, stride_b, K, h, l, isc, N, s);
+            return true;
+        }
+    }
+    if (g_tc_mode & 2) w2_hc_dual_launch<2>(Wa, rows_a, out_a, stride_a, Wb, rows_b, out_b, stride_b, K, h, l, isc, N, s);
+    else w2_hc_dual_launch<0>(Wa, rows_a, out_a, stride_a, Wb, rows_b, out_b, stride_b, K, h, l, isc, N, s);
+    return true;
+}
+template <int MODE>
+static void w2_hc_upmix_launch(const uint8_t* W, int D, int hc, int K, const __half* xh, const __half* xl, const float* isc, int N, const float* h, const float* wn, const float* rr, float* x, cudaStream_t s) {
+    if (g_w2_nt >= 4) gemm_sk_w2_hcmix_kernel<8, MODE, 4><<<dim3(D / kW2Rows, (N + 63) / 64), 128, 0, s>>>(W, D, hc, K, xh, xl, isc, N, h, wn, rr, x);
+    else gemm_sk_w2_hcmix_kernel<8, MODE, 2><<<dim3(D / kW2Rows, (N + kW2Tok - 1) / kW2Tok), 128, 0, s>>>(W, D, hc, K, xh, xl, isc, N, h, wn, rr, x);
+}
+bool w2_hc_upmix(const uint8_t* W, int code, int D, int hc, int K, const void* xh, const void* xl, const float* isc, int N, const float* h, const float* wn, const float* rr, float* x, void* scratch,
+                 size_t scratch_bytes, cudaStream_t s) {
+    if (code != 8 || hc != kW2Waves || (D % 64) || (K & 255) || (g_tc_mode & 1)) return false;
+    const __half *xh_ = static_cast<const __half*>(xh), *xl_ = static_cast<const __half*>(xl);
+    if (w2p11_on()) {
+        const int nwt = hc * D / 32, nsb = K >> 8;
+        const size_t qbytes = static_cast<size_t>(nwt) * nsb * kW2P11Tile;
+        uint8_t* scr = static_cast<uint8_t*>(scratch);
+        if (scr && qbytes + static_cast<size_t>(nwt) * nsb * 128 * sizeof(float) <= scratch_bytes) {
+            float* e = reinterpret_cast<float*>(scr + qbytes);
+            w2p11_pack(W, hc * D, K, scr, e, s);
+            static const int nt = w2p11_env("STRATA_L32_HC_NT_UP", 2), dg = w2p11_env("STRATA_L32_HC_DG_UP", 2);   // gfx1150: 32 tokens x 64 positions per block (276 ms vs 308 for 32 positions, 371 for 16 tokens)
+            if (nt == 1 && dg == 2) gemm_w2p11s_hcmix_kernel<1, 2><<<dim3(D / 64, (N + 15) / 16), 256, 0, s>>>(scr, e, D, hc, K, xh_, xl_, isc, N, h, wn, rr, x);
+            else if (nt == 1) gemm_w2p11s_hcmix_kernel<1, 1><<<dim3(D / 32, (N + 15) / 16), 128, 0, s>>>(scr, e, D, hc, K, xh_, xl_, isc, N, h, wn, rr, x);
+            else if (dg == 2) gemm_w2p11s_hcmix_kernel<2, 2><<<dim3(D / 64, (N + 31) / 32), 256, 0, s>>>(scr, e, D, hc, K, xh_, xl_, isc, N, h, wn, rr, x);
+            else gemm_w2p11s_hcmix_kernel<2, 1><<<dim3(D / 32, (N + 31) / 32), 128, 0, s>>>(scr, e, D, hc, K, xh_, xl_, isc, N, h, wn, rr, x);
+            return true;
+        }
+    }
+    if (g_tc_mode & 2) w2_hc_upmix_launch<2>(W, D, hc, K, xh_, xl_, isc, N, h, wn, rr, x, s);
+    else w2_hc_upmix_launch<0>(W, D, hc, K, xh_, xl_, isc, N, h, wn, rr, x, s);
+    return true;
 }
 void w2_reserve(cudaStream_t s) {
     if (g_w2_pack > 0) (void)w2p_scratch(s);   // the repack scratch of the packed trunk GEMM, taken here with the other scratch (before the KV cache); nullptr = no room, the unpacked kernel is used

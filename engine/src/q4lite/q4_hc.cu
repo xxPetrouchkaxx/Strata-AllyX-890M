@@ -8,6 +8,10 @@
 #include "q4_hc.hpp"
 
 #include "ling32_dev.cuh"
+#include "ling32_kernels.hpp"
+#include "q4_prof.hpp"
+
+#include <algorithm>
 
 #include <cstdint>
 #include <cstdlib>
@@ -245,6 +249,73 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_n(const float* __restrict__ t
     }
 }
 
+
+#if defined(STRATA_USE_HIP)
+// ---- prefill batches (HIP): the hyper-connection read in four launches instead of eleven (hc_norm, fwht128, split + down GEMM, split + inject GEMM, hc_down_act, fwht128, split + up GEMM,
+// hc_mix), bit-identical to them: the same float expressions, and the WMMA GEMMs are Ling's w2_core over activations split here exactly as split_x_kernel splits them.
+
+// grid (hc, N), block 256 (D = 2048): k_hc_norm_rot, then the rotated group is split into the GEMM's fp16 hi / lo rows (power-of-two scale per 64 values) instead of being stored as floats
+__global__ void __launch_bounds__(256) k_hc_norm_split(const float* __restrict__ h, const float* __restrict__ w, int hc, int D, float eps, float* __restrict__ rr, __half* __restrict__ xh,
+                                                       __half* __restrict__ xl, float* __restrict__ isc_out) {
+    __shared__ float sh[32];
+    __shared__ float tile[2048];
+    const size_t base = (static_cast<size_t>(blockIdx.y) * hc + blockIdx.x) * D;
+    const size_t wb = static_cast<size_t>(blockIdx.x) * D;
+    float ss = 0.0f;   // the loops of hc_norm_kernel as written (an unrolled register copy of the group changes the float sums: not bit-identical)
+    for (int d = threadIdx.x; d < D; d += blockDim.x) { const float v = h[base + d]; ss += v * v; }
+    for (int off = 16; off >= 1; off >>= 1) ss += __shfl_xor_sync(0xFFFFFFFFu, ss, off);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (lane == 0) sh[warp] = ss;
+    __syncthreads();
+    float tot = 0.0f;
+    for (int i = 0; i < (blockDim.x >> 5); ++i) tot += sh[i];   // fixed order (= block_sum of hc_norm_kernel)
+    const float r = rsqrtf(tot / static_cast<float>(D) + eps);
+    if (threadIdx.x == 0) rr[static_cast<size_t>(blockIdx.y) * hc + blockIdx.x] = r;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const float v = h[base + d] * r * (1.0f + w[wb + d]);
+        tile[d] = v;
+    }
+    __syncthreads();
+    for (int sl = warp; sl < D / 128; sl += (blockDim.x >> 5)) {
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = tile[sl * 128 + lane * 4 + i];
+        dk::fwht128_warp(v, lane);
+        const size_t e0 = base + sl * 128 + lane * 4;   // float index; lanes 0-15 / 16-31 are the two 64-groups of the slice
+        float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+        for (int m = 8; m >= 1; m >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, m, 16));
+        float sc, isc;
+        dk::group_pow2(am, sc, isc);
+        if ((lane & 15) == 0) isc_out[e0 >> 6] = isc;
+        uint2 hi, mid, lo;
+        dk::split_x4<false>(make_float4(v[0] * sc, v[1] * sc, v[2] * sc, v[3] * sc), hi, mid, lo);
+        reinterpret_cast<uint2*>(xh)[e0 >> 2] = hi;
+        reinterpret_cast<uint2*>(xl)[e0 >> 2] = lo;
+    }
+}
+
+// one warp per 128 values of t [N][rank]: silu(t / hc) (hc_down_act), FWHT-128 (fwht128_kernel), then the split of the up GEMM's activation
+__global__ void __launch_bounds__(128) k_hc_act_split(const float* __restrict__ t, int n128, float inv_hc, __half* __restrict__ xh, __half* __restrict__ xl, float* __restrict__ isc_out) {
+    const int blk = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (blk >= n128) return;
+    const size_t e0 = static_cast<size_t>(blk) * 128 + lane * 4;
+    const float4 f = *reinterpret_cast<const float4*>(t + e0);
+    float v[4] = {siluf_(f.x * inv_hc), siluf_(f.y * inv_hc), siluf_(f.z * inv_hc), siluf_(f.w * inv_hc)};
+    dk::fwht128_warp(v, lane);
+    float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (int m = 8; m >= 1; m >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, m, 16));
+    float sc, isc;
+    dk::group_pow2(am, sc, isc);
+    if ((lane & 15) == 0) isc_out[e0 >> 6] = isc;
+    uint2 hi, mid, lo;
+    dk::split_x4<false>(make_float4(v[0] * sc, v[1] * sc, v[2] * sc, v[3] * sc), hi, mid, lo);
+    reinterpret_cast<uint2*>(xh)[e0 >> 2] = hi;
+    reinterpret_cast<uint2*>(xl)[e0 >> 2] = lo;
+}
+
+#endif
 }  // namespace
 
 bool hc_fused_ok(int hc, int D, int rank, int K, int N) { return hc == 4 && D == 2048 && rank == 256 && K == hc * D && N >= 1 && N <= 4; }
@@ -272,6 +343,43 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
         case 3: k_hc_up_mix_n<3><<<D / 2, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
         default: k_hc_up_mix_n<4><<<D / 2, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
     }
+}
+
+bool hc_read_prefill(const float* h, const float* norm_w, const uint8_t* w_down, int code_down, const uint8_t* w_up, int code_up, const uint8_t* w_inj, int code_inj, int hc, int D, int rank, float eps, int N,
+                     float* hn, float* rot, float* u, size_t cap_tokens, float* t, float* raw, float* x, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    static const bool off = [] { const char* e = std::getenv("STRATA_Q4_HC_PREFILL"); return e && e[0] == '0'; }();
+    if (off || hc != 4 || D != 2048 || rank != 256 || N <= 16 || static_cast<size_t>(N) > cap_tokens || code_down != 8 || code_up != 8 || (w_inj && code_inj != 8)) return false;
+    if (strata::ling32::gpu::g_tc_min_n <= 0 || N < strata::ling32::gpu::g_tc_min_n || (strata::ling32::gpu::g_tc_mode & 1)) return false;   // the old path would not have taken the 2-term WMMA GEMMs
+    const int K = hc * D;
+    // scratch: the engine's buffers this path leaves unused ([cap_tokens][hc * D] floats each; nothing is allocated here).  rot: the split hi / lo rows of the rotated hn (N K halves each);
+    // u: the inverse group scales, the split act rows, their scales, the rsqrt factors; hn: the weight repack of the gfx11 kernels (hn itself is recomputed by the up GEMM's epilogue)
+    const size_t nk = static_cast<size_t>(N) * K, nr = static_cast<size_t>(N) * rank;
+    __half* xh = reinterpret_cast<__half*>(rot);
+    __half* xl = xh + nk;
+    float* isc = u;
+    __half* th = reinterpret_cast<__half*>(isc + nk / 64);
+    __half* tl = th + nr;
+    float* tisc = reinterpret_cast<float*>(tl + nr);
+    float* rr = tisc + nr / 64;
+    void* pack = hn;
+    const size_t pack_bytes = cap_tokens * static_cast<size_t>(K) * sizeof(float);
+    static const bool hp = std::getenv("STRATA_Q4_HC_PROF") != nullptr;   // STRATA_Q4_PROFILE: the four launches as sections of their own
+    if (hp) prof_sec("hc_pre");
+    k_hc_norm_split<<<dim3(hc, N), 256, 0, s>>>(h, norm_w, hc, D, eps, rr, xh, xl, isc);
+    if (hp) prof_sec("hcp.norm_split");
+    if (!strata::ling32::gpu::w2_hc_dual(w_down, code_down, rank, t, rank, w_inj, code_inj, hc, raw, hc, K, xh, xl, isc, N, pack, pack_bytes, s)) return false;
+    if (hp) prof_sec("hcp.down_inj");
+    const int n128 = N * rank / 128;
+    k_hc_act_split<<<(n128 + 3) / 4, 128, 0, s>>>(t, n128, 1.0f / static_cast<float>(hc), th, tl, tisc);
+    if (hp) prof_sec("hcp.act_split");
+    struct Tail { bool on; ~Tail() { if (on) prof_sec("hcp.up_mix"); } } tail{hp};
+    return strata::ling32::gpu::w2_hc_upmix(w_up, code_up, D, hc, rank, th, tl, tisc, N, h, norm_w, rr, x, pack, pack_bytes, s);
+#else
+    (void)h; (void)norm_w; (void)w_down; (void)code_down; (void)w_up; (void)code_up; (void)w_inj; (void)code_inj; (void)hc; (void)D; (void)rank; (void)eps; (void)N; (void)hn; (void)rot; (void)u; (void)cap_tokens;
+    (void)t; (void)raw; (void)x; (void)s;
+    return false;
+#endif
 }
 
 }  // namespace strata::q4lite::gpu

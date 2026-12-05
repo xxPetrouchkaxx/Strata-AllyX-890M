@@ -514,3 +514,346 @@ static void launch_w2(const uint8_t* W, int rows, int K, const float* x, int N, 
     const dim3 grid((rows + kW2Rows * kW2Waves - 1) / (kW2Rows * kW2Waves), (N + kW2Tok - 1) / kW2Tok);
     gemm_sk_w2_kernel<CODE, MODE, 2><<<grid, 128, 0, s>>>(W, rows, K, xh, xh + dl, (MODE & 1) ? xh + dm : nullptr, reinterpret_cast<const float*>(xh + 3 * dl), N, out, out_stride, accumulate ? 1 : 0);
 }
+
+// ---- hyper-connection prefill (q4lite, AMD): the GEMMs of the hyper-connection read over activations the caller has already split (split_x_kernel layout: hi / lo rows, the inverse
+// group scales).  Every output is the w2_core value of gemm_sk_w2_kernel for the same row and token (bit-identical); only the mapping of blocks to rows and the epilogue differ.
+// (a) two matrices over the same activation in one launch: row blocks < nba read Wa (rows_a, out_a), the others Wb (rows_b, out_b).  The 4-row inject matrix rides along with the down
+//     projection instead of a launch of its own (32 waves for the whole GPU, each with the full K loop).
+template <int CODE, int MODE, int NTK>
+__global__ void __launch_bounds__(128) gemm_sk_w2_dual_kernel(const uint8_t* __restrict__ Wa, int rows_a, int nba, float* __restrict__ out_a, int stride_a, const uint8_t* __restrict__ Wb, int rows_b,
+                                                              float* __restrict__ out_b, int stride_b, int K, const __half* __restrict__ xh, const __half* __restrict__ xl, const float* __restrict__ isc, int N) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const bool isb = static_cast<int>(blockIdx.x) >= nba;
+    const uint8_t* W = isb ? Wb : Wa;
+    const int rows = isb ? rows_b : rows_a;
+    float* out = isb ? out_b : out_a;
+    const int out_stride = isb ? stride_b : stride_a;
+    const int row0 = ((isb ? static_cast<int>(blockIdx.x) - nba : static_cast<int>(blockIdx.x)) * kW2Waves + warp) * kW2Rows;
+    if (row0 >= rows) return;
+    const int tok0 = blockIdx.y * (16 * NTK);
+    const int ntv = min(NTK, (N - tok0 + 15) >> 4);
+    const __half* xrow[NTK];
+    const float* iscrow[NTK];
+#pragma unroll
+    for (int nt = 0; nt < NTK; ++nt) {
+        const int tk = tok0 + nt * 16 + (lane & 15);
+        xrow[nt] = xh + static_cast<size_t>(tk < N ? tk : N - 1) * K;
+        iscrow[nt] = isc + static_cast<size_t>(tk < N ? tk : N - 1) * (K >> 6);
+    }
+    wacc_t tot[2][NTK];
+    if (ntv == NTK) w2_core<CODE, MODE, NTK, true>(W, rows, K, row0, ntv, xrow, iscrow, static_cast<size_t>(xl - xh), 0, tot, lane);
+    else w2_core<CODE, MODE, NTK, false>(W, rows, K, row0, ntv, xrow, iscrow, static_cast<size_t>(xl - xh), 0, tot, lane);
+#pragma unroll
+    for (int nt = 0; nt < NTK; ++nt) {
+        const int tk = tok0 + nt * 16 + (lane & 15);
+        if (nt < ntv && tk < N) {
+#pragma unroll
+            for (int t = 0; t < 2; ++t)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int r = row0 + t * 16 + wmma_row_of(i, lane);
+                    if (r < rows) out[static_cast<size_t>(tk) * out_stride + r] = tot[t][nt][i];
+                }
+        }
+    }
+}
+
+__device__ __forceinline__ float w2_hc_sigmoidf(float x) { return 1.0f / (1.0f + expf(-x)); }   // = sigmoidf_ of q4lite's q4_glue.cu
+
+// (b) the up projection of the hyper-connection read with hc_mix as the epilogue: a block owns 32 positions d (d0 .. d0 + 31) and the 16 NTK tokens of blockIdx.y; wave c (hc = kW2Waves = 4)
+//     computes the rows c * D + d of W (the branch-c up row of position d), u goes to LDS, then x[t][d] = sum_c sigmoid(u[t][c * D + d]) * hn[t][c][d] / hc with hc_mix_kernel's loop,
+//     hn = h * r * (1 + w) recomputed from h and the per-group rsqrt factors rr [N][hc] (hn is not stored).
+//     u never reaches memory (32 MB written and read again per 1024-token chunk before).
+template <int CODE, int MODE, int NTK>
+__global__ void __launch_bounds__(128) gemm_sk_w2_hcmix_kernel(const uint8_t* __restrict__ W, int D, int hc, int K, const __half* __restrict__ xh, const __half* __restrict__ xl, const float* __restrict__ isc, int N,
+                                                               const float* __restrict__ h, const float* __restrict__ wn, const float* __restrict__ rr, float* __restrict__ x) {
+    __shared__ float su[kW2Waves][16 * NTK][kW2Rows + 1];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int d0 = blockIdx.x * kW2Rows, rows = kW2Waves * D;
+    const int row0 = warp * D + d0;
+    const int tok0 = blockIdx.y * (16 * NTK);
+    const int ntv = min(NTK, (N - tok0 + 15) >> 4);
+    const __half* xrow[NTK];
+    const float* iscrow[NTK];
+#pragma unroll
+    for (int nt = 0; nt < NTK; ++nt) {
+        const int tk = tok0 + nt * 16 + (lane & 15);
+        xrow[nt] = xh + static_cast<size_t>(tk < N ? tk : N - 1) * K;
+        iscrow[nt] = isc + static_cast<size_t>(tk < N ? tk : N - 1) * (K >> 6);
+    }
+    wacc_t tot[2][NTK];
+    if (ntv == NTK) w2_core<CODE, MODE, NTK, true>(W, rows, K, row0, ntv, xrow, iscrow, static_cast<size_t>(xl - xh), 0, tot, lane);
+    else w2_core<CODE, MODE, NTK, false>(W, rows, K, row0, ntv, xrow, iscrow, static_cast<size_t>(xl - xh), 0, tot, lane);
+#pragma unroll
+    for (int nt = 0; nt < NTK; ++nt)
+#pragma unroll
+        for (int t = 0; t < 2; ++t)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) su[warp][nt * 16 + (lane & 15)][t * 16 + wmma_row_of(i, lane)] = tot[t][nt][i];
+    __syncthreads();
+    for (int e = threadIdx.x; e < 16 * NTK * kW2Rows; e += 128) {
+        const int tl = e / kW2Rows, dl = e - tl * kW2Rows, tk = tok0 + tl, d = d0 + dl;
+        if (tk >= N) continue;
+        float s = 0.0f;
+        for (int c = 0; c < hc; ++c) {
+            const size_t at = (static_cast<size_t>(tk) * hc + c) * D + d;
+            const float hv = h[at] * rr[static_cast<size_t>(tk) * hc + c] * (1.0f + wn[static_cast<size_t>(c) * D + d]);   // hn of hc_norm_kernel, recomputed (same expression)
+            s += w2_hc_sigmoidf(su[c][tl][dl]) * hv;
+        }
+        x[static_cast<size_t>(tk) * D + d] = s / static_cast<float>(hc);
+    }
+}
+
+// (c) gfx11, tc mode 2: the same two kernels over weights repacked per call into the gfx11 A-fragment layout.  w2_core reads every k16 step of the two row tiles with 16 unaligned dword loads
+//     (the 262-byte S8_K superblock is only 2-byte aligned) and recomputes the 16 group scales from the superblock bytes; packed, a lane takes one 16-byte load per tile and k16 step and two float4
+//     loads of scales per group.  Same bytes, same fragments, same expressions: bit-identical to w2_core.
+//   q:   per (wave tile wt of 32 rows, superblock sb) 8192 bytes: [k16 step s (16)][tile t (2)][row r16 (16)][16 q bytes]  (lanes 16 .. 31 read the row of lane & 15: the gfx11 A layout)
+//   eff: per (wt, sb) 128 floats: [group g (4)][t (2)][h (2)][i (8)] = the scale of row 16 t + 2 i + h (wmma_row_of on gfx11), group g
+constexpr size_t kW2P11Tile = 8192;
+__global__ void __launch_bounds__(256) w2p11_pack_q_kernel(const uint8_t* __restrict__ W, int rows, int nsb, int nwt, uint8_t* __restrict__ dst) {
+    const size_t gid = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;   // one 16-byte chunk
+    if (gid >= static_cast<size_t>(nwt) * nsb * 512) return;
+    const int r16 = static_cast<int>(gid & 15), t = static_cast<int>((gid >> 4) & 1), s = static_cast<int>((gid >> 5) & 15);
+    const size_t blk = gid >> 9;
+    const int sb = static_cast<int>(blk % nsb), wt = static_cast<int>(blk / nsb);
+    int row = wt * 32 + t * 16 + r16;
+    if (row >= rows) row = rows - 1;
+    const uint8_t* src = W + (static_cast<size_t>(row) * nsb + sb) * Sk<8>::kBytes + 6 + s * 16;
+    uint4 v;
+    v.x = w2_ldu32(src);
+    v.y = w2_ldu32(src + 4);
+    v.z = w2_ldu32(src + 8);
+    v.w = w2_ldu32(src + 12);
+    reinterpret_cast<uint4*>(dst)[gid] = v;
+}
+__global__ void __launch_bounds__(256) w2p11_pack_eff_kernel(const uint8_t* __restrict__ W, int rows, int nsb, int nwt, float* __restrict__ dst) {
+    const size_t gid = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x;
+    if (gid >= static_cast<size_t>(nwt) * nsb * 128) return;
+    const int i = static_cast<int>(gid & 7), h = static_cast<int>((gid >> 3) & 1), t = static_cast<int>((gid >> 4) & 1), g = static_cast<int>((gid >> 5) & 3);
+    const size_t blk = gid >> 7;
+    const int sb = static_cast<int>(blk % nsb), wt = static_cast<int>(blk / nsb);
+    int row = wt * 32 + t * 16 + 2 * i + h;
+    if (row >= rows) row = rows - 1;
+    const uint8_t* bb = W + (static_cast<size_t>(row) * nsb + sb) * Sk<8>::kBytes;
+    const float Dh = __half2float(__ushort_as_half(static_cast<unsigned short>(bb[0] | (bb[1] << 8))));
+    dst[gid] = group_scale<8>(bb, Dh, g);
+}
+
+__device__ __forceinline__ wfrag_t w2p11_frag(const uint4& v) {
+    uint32_t r[8];
+    w2_ints4<8>(v.x, r[0], r[1]);
+    w2_ints4<8>(v.y, r[2], r[3]);
+    w2_ints4<8>(v.z, r[4], r[5]);
+    w2_ints4<8>(v.w, r[6], r[7]);
+    wfrag_t f;
+    __builtin_memcpy(&f, r, 32);
+    return f;
+}
+
+// (d) the packed gfx11 kernels with the activation tile staged in LDS: the waves of a block share their 16 NT tokens, so the hi / lo rows are read from L2 once per block instead of once per
+//     wave and lane half (the w2_core kernels read every activation row 2 x (rows / 32) times: ~600 MB of L2 traffic per 1024-token down projection).  One 64-k group per stage, double
+//     buffered, one barrier per group.  The fragments are the same halves: bit-identical.
+constexpr int kW2LdsRow = 72;   // halves per staged token row (64 + 8 padding: 144-byte rows, 16-byte aligned)
+
+template <int NT, int NW>
+struct W2Stage {
+    static constexpr int kRows = 16 * NT;                  // token rows of the block
+    static constexpr int kPieces = 2 * kRows * 8;          // 16-byte pieces per group: hi / lo x rows x 64 halves
+    static constexpr int kPer = (kPieces + 32 * NW - 1) / (32 * NW);
+    static constexpr int kHalves = 2 * kRows * kW2LdsRow;  // one buffer
+};
+
+template <int NT, int NW>
+struct W2Regs {
+    uint4 v[W2Stage<NT, NW>::kPer];
+};
+
+template <int NT, int NW>
+__device__ __forceinline__ void w2s_load(W2Regs<NT, NW>& reg, const __half* __restrict__ xh, size_t dl, int K, int N, int tok0, int kbase) {
+#pragma unroll
+    for (int j = 0; j < W2Stage<NT, NW>::kPer; ++j) {
+        const int pc = threadIdx.x + j * 32 * NW;
+        if (pc < W2Stage<NT, NW>::kPieces) {
+            const int hl = pc / (W2Stage<NT, NW>::kRows * 8), rem = pc - hl * (W2Stage<NT, NW>::kRows * 8), tr = rem >> 3, pp = rem & 7;
+            const int tk = min(tok0 + tr, N - 1);
+            reg.v[j] = *reinterpret_cast<const uint4*>(xh + (hl ? dl : 0) + static_cast<size_t>(tk) * K + kbase + pp * 8);
+        }
+    }
+}
+template <int NT, int NW>
+__device__ __forceinline__ void w2s_store(const W2Regs<NT, NW>& reg, __half* buf) {
+#pragma unroll
+    for (int j = 0; j < W2Stage<NT, NW>::kPer; ++j) {
+        const int pc = threadIdx.x + j * 32 * NW;
+        if (pc < W2Stage<NT, NW>::kPieces) {
+            const int hl = pc / (W2Stage<NT, NW>::kRows * 8), rem = pc - hl * (W2Stage<NT, NW>::kRows * 8), tr = rem >> 3, pp = rem & 7;
+            *reinterpret_cast<uint4*>(buf + (hl * W2Stage<NT, NW>::kRows + tr) * kW2LdsRow + pp * 8) = reg.v[j];
+        }
+    }
+}
+
+// the packed core (w2p11_core) with B from the staged buffers; every thread of the block must call it (barriers); active = this wave owns a real tile
+template <int NT, int NW>
+__device__ __forceinline__ void w2p11_core_lds(const uint8_t* __restrict__ qwt, const float* __restrict__ ewt, bool active, int nsb, int ntv, int tok0, int N, int K, const __half* __restrict__ xh, size_t dl,
+                                               const float* const (&iscrow)[NT], __half* stage, wacc_t (&tot)[2][NT], int lane) {
+    using S = W2Stage<NT, NW>;
+    const int h = lane >> 4;
+#pragma unroll
+    for (int t = 0; t < 2; ++t)
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) tot[t][nt] = wacc_t{0, 0, 0, 0, 0, 0, 0, 0};
+    W2Regs<NT, NW> reg;
+    w2s_load<NT, NW>(reg, xh, dl, K, N, tok0, 0);
+    w2s_store<NT, NW>(reg, stage);
+    __syncthreads();
+    const int nq = nsb * 4;
+#pragma unroll 1
+    for (int q = 0; q < nq; ++q) {
+        const int sb = q >> 2, g = q & 3;
+        if (q + 1 < nq) w2s_load<NT, NW>(reg, xh, dl, K, N, tok0, (q + 1) * 64);
+        if (active) {
+            const __half* buf = stage + (q & 1) * S::kHalves;
+            const uint8_t* qb = qwt + static_cast<size_t>(sb) * kW2P11Tile + (lane & 15) * 16;
+            const float* eb = ewt + static_cast<size_t>(sb) * 128;
+            wacc_t cg[2][NT];
+#pragma unroll
+            for (int t = 0; t < 2; ++t)
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) cg[t][nt] = wacc_t{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int s4 = 0; s4 < 4; ++s4) {
+                const int s = g * 4 + s4;
+                const wfrag_t a0 = w2p11_frag(*reinterpret_cast<const uint4*>(qb + (s * 2 + 0) * 256)), a1 = w2p11_frag(*reinterpret_cast<const uint4*>(qb + (s * 2 + 1) * 256));
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    if (nt < ntv) {
+                        const __half* ph = buf + (nt * 16 + (lane & 15)) * kW2LdsRow + s4 * 16;
+                        const __half* pl = ph + S::kRows * kW2LdsRow;
+                        wfrag_t bh, bl;
+                        const uint4 h0 = *reinterpret_cast<const uint4*>(ph), h1 = *reinterpret_cast<const uint4*>(ph + 8);
+                        const uint4 l0 = *reinterpret_cast<const uint4*>(pl), l1 = *reinterpret_cast<const uint4*>(pl + 8);
+                        __builtin_memcpy(reinterpret_cast<char*>(&bh), &h0, 16);
+                        __builtin_memcpy(reinterpret_cast<char*>(&bh) + 16, &h1, 16);
+                        __builtin_memcpy(reinterpret_cast<char*>(&bl), &l0, 16);
+                        __builtin_memcpy(reinterpret_cast<char*>(&bl) + 16, &l1, 16);
+                        wacc_t c0 = wacc_t{0, 0, 0, 0, 0, 0, 0, 0}, c1 = wacc_t{0, 0, 0, 0, 0, 0, 0, 0};
+                        c0 = wmma_f16(a0, bh, c0);
+                        c1 = wmma_f16(a1, bh, c1);
+                        c0 = wmma_f16(a0, bl, c0);
+                        c1 = wmma_f16(a1, bl, c1);
+                        cg[0][nt] = cg[0][nt] + c0;
+                        cg[1][nt] = cg[1][nt] + c1;
+                    }
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                const float4* e4 = reinterpret_cast<const float4*>(eb + g * 32 + t * 16 + h * 8);
+                const float4 e0 = e4[0], e1 = e4[1];
+                const float eff[8] = {e0.x, e0.y, e0.z, e0.w, e1.x, e1.y, e1.z, e1.w};
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    const float is = nt < ntv ? iscrow[nt][sb * 4 + g] : 1.0f;
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) tot[t][nt][i] += (eff[i] * is) * cg[t][nt][i];
+                }
+            }
+        }
+        if (q + 1 < nq) w2s_store<NT, NW>(reg, stage + ((q + 1) & 1) * S::kHalves);
+        __syncthreads();
+    }
+}
+
+// down + inject over one packed "virtual" matrix: wave tiles 0 .. nwa - 1 are matrix A (rows_a), nwa .. nwa + nwb - 1 matrix B (rows_b).  grid (ceil((nwa + nwb) / NW), token tiles)
+template <int NT, int NW>
+__global__ void __launch_bounds__(32 * NW) gemm_w2p11s_dual_kernel(const uint8_t* __restrict__ q, const float* __restrict__ e, int nwa, int nwb, int rows_a, float* __restrict__ out_a, int stride_a,
+                                                                   int rows_b, float* __restrict__ out_b, int stride_b, int K, const __half* __restrict__ xh, const __half* __restrict__ xl,
+                                                                   const float* __restrict__ isc, int N) {
+#if defined(__GFX11__)
+    __shared__ __align__(16) __half stage[2 * W2Stage<NT, NW>::kHalves];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int wt = blockIdx.x * NW + warp;
+    const bool isb = wt >= nwa;
+    const int rows = isb ? rows_b : rows_a;
+    const int row0 = (isb ? wt - nwa : wt) * kW2Rows;
+    const bool active = wt < nwa + nwb && row0 < rows;
+    const int nsb = K >> 8;
+    const int tok0 = blockIdx.y * (16 * NT);
+    const int ntv = min(NT, (N - tok0 + 15) >> 4);
+    const float* iscrow[NT];
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        const int tk = tok0 + nt * 16 + (lane & 15);
+        iscrow[nt] = isc + static_cast<size_t>(tk < N ? tk : N - 1) * (K >> 6);
+    }
+    const int wtc = active ? wt : 0;
+    wacc_t tot[2][NT];
+    w2p11_core_lds<NT, NW>(q + static_cast<size_t>(wtc) * nsb * kW2P11Tile, e + static_cast<size_t>(wtc) * nsb * 128, active, nsb, ntv, tok0, N, K, xh, static_cast<size_t>(xl - xh), iscrow, stage, tot, lane);
+    if (!active) return;
+    float* out = isb ? out_b : out_a;
+    const int out_stride = isb ? stride_b : stride_a;
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        const int tk = tok0 + nt * 16 + (lane & 15);
+        if (nt < ntv && tk < N) {
+#pragma unroll
+            for (int t = 0; t < 2; ++t)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int r = row0 + t * 16 + wmma_row_of(i, lane);
+                    if (r < rows) out[static_cast<size_t>(tk) * out_stride + r] = tot[t][nt][i];
+                }
+        }
+    }
+#endif
+}
+
+// up + hc_mix: DG groups of 32 positions per block, wave = (dg, branch c); grid (D / (32 DG), token tiles)
+template <int NT, int DG>
+__global__ void __launch_bounds__(128 * DG) gemm_w2p11s_hcmix_kernel(const uint8_t* __restrict__ q, const float* __restrict__ e, int D, int hc, int K, const __half* __restrict__ xh, const __half* __restrict__ xl,
+                                                                     const float* __restrict__ isc, int N, const float* __restrict__ h, const float* __restrict__ wn, const float* __restrict__ rr,
+                                                                     float* __restrict__ x) {
+#if defined(__GFX11__)
+    constexpr int NW = 4 * DG;
+    constexpr int kStage = 2 * W2Stage<NT, NW>::kHalves * 2;                 // bytes
+    constexpr int kSu = DG * 4 * 16 * NT * (kW2Rows + 1) * 4;               // bytes
+    __shared__ __align__(16) unsigned char smem[kStage > kSu ? kStage : kSu];
+    __half* stage = reinterpret_cast<__half*>(smem);
+    float* su = reinterpret_cast<float*>(smem);                              // after the last barrier of the core: the stage is free
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int c = warp & 3, dg = warp >> 2;
+    const int d0 = (blockIdx.x * DG + dg) * kW2Rows;
+    const int wt = (c * D + d0) / kW2Rows;
+    const int nsb = K >> 8;
+    const int tok0 = blockIdx.y * (16 * NT);
+    const int ntv = min(NT, (N - tok0 + 15) >> 4);
+    const float* iscrow[NT];
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        const int tk = tok0 + nt * 16 + (lane & 15);
+        iscrow[nt] = isc + static_cast<size_t>(tk < N ? tk : N - 1) * (K >> 6);
+    }
+    wacc_t tot[2][NT];
+    w2p11_core_lds<NT, NW>(q + static_cast<size_t>(wt) * nsb * kW2P11Tile, e + static_cast<size_t>(wt) * nsb * 128, true, nsb, ntv, tok0, N, K, xh, static_cast<size_t>(xl - xh), iscrow, stage, tot, lane);
+    auto SU = [&](int g_, int c_, int tl_, int dl_) -> float& { return su[((g_ * 4 + c_) * (16 * NT) + tl_) * (kW2Rows + 1) + dl_]; };
+#pragma unroll
+    for (int nt = 0; nt < NT; ++nt)
+#pragma unroll
+        for (int t = 0; t < 2; ++t)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) SU(dg, c, nt * 16 + (lane & 15), t * 16 + wmma_row_of(i, lane)) = tot[t][nt][i];
+    __syncthreads();
+    for (int el = threadIdx.x; el < DG * 16 * NT * kW2Rows; el += 128 * DG) {
+        const int g_ = el / (16 * NT * kW2Rows), r_ = el - g_ * (16 * NT * kW2Rows);
+        const int tl = r_ / kW2Rows, dl = r_ - tl * kW2Rows, tk = tok0 + tl, d = (blockIdx.x * DG + g_) * kW2Rows + dl;
+        if (tk >= N) continue;
+        float s = 0.0f;
+        for (int cc = 0; cc < hc; ++cc) {
+            const size_t at = (static_cast<size_t>(tk) * hc + cc) * D + d;
+            const float hv = h[at] * rr[static_cast<size_t>(tk) * hc + cc] * (1.0f + wn[static_cast<size_t>(cc) * D + d]);   // hn of hc_norm_kernel, recomputed (same expression)
+            s += w2_hc_sigmoidf(SU(g_, cc, tl, dl)) * hv;
+        }
+        x[static_cast<size_t>(tk) * D + d] = s / static_cast<float>(hc);
+    }
+#endif
+}

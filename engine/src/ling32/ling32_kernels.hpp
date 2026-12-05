@@ -259,6 +259,13 @@ void argmax_rows(const float* logits, int N, int V, int* out, cudaStream_t s);
 const void* w2_split_acts(const float* x, size_t rows_n, int K, int mode, cudaStream_t s, size_t* dl, size_t* dm);
 // reserve the scratch of a stream now (a stream capture must not allocate)
 void w2_reserve(cudaStream_t s);
+// the hyper-connection read of q4lite prefill batches over activations split by the caller (split_x_kernel layout, tc modes 0 / 2, S8_K only; false = not taken).  Bit-identical to gemm_sk_tc.
+// scratch: device memory of the caller for the per-call weight repack of the gfx11 kernels (~2.5 MB; too small or null: the w2_core kernels).
+// w2_hc_dual: out_a = Wa x (rows_a) and, when Wb, out_b = Wb x (rows_b) in one launch.  w2_hc_upmix: u = W x (hc * D rows), x[t][d] = sum_c sigmoid(u[t][c D + d]) hn[t][c][d] / hc (hc_mix) without storing u; hn = h * rr[t][c] * (1 + wn[c][d]) is recomputed.
+bool w2_hc_dual(const uint8_t* Wa, int code_a, int rows_a, float* out_a, int stride_a, const uint8_t* Wb, int code_b, int rows_b, float* out_b, int stride_b, int K, const void* xh, const void* xl, const float* isc,
+                int N, void* scratch, size_t scratch_bytes, cudaStream_t s);
+bool w2_hc_upmix(const uint8_t* W, int code, int D, int hc, int K, const void* xh, const void* xl, const float* isc, int N, const float* h, const float* wn, const float* rr, float* x, void* scratch,
+                 size_t scratch_bytes, cudaStream_t s);
 #endif
 
 }  // namespace strata::ling32::gpu

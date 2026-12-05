@@ -393,6 +393,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (!no_fuse && hw.down.qp && hw.up.qp && (!hw.inject.p || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
             gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, hw.inject.p ? hw.inject.qp : nullptr, hw.inject.p ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, N, I.hn,
                                I.rot, I.t, I.raw, I.x, st);
+        } else if (!no_fuse && N > 16 && HD == c.hc * D && gpu::hc_read_prefill(I.h, hw.norm, hw.down.p, hw.down.code, hw.up.p, hw.up.code, hw.inject.p, hw.inject.code, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.u,
+                                                                                   static_cast<size_t>(opt.max_tokens), I.t, I.raw, I.x, st)) {
+            // prefill batches (HIP): norm + FWHT + split, down + inject GEMM, act + split, up GEMM + mix (q4_hc.cu), bit-identical to the kernels below
         } else {
             gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st);
             L::fwht128(I.hn, I.rot, N, HD, st);
