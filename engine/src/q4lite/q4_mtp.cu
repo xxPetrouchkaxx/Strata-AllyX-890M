@@ -130,6 +130,7 @@ struct Q4Mtp::Impl {
     int* h_report = nullptr;        // pinned
     cudaGraphExec_t gstep[4] = {nullptr}, gref[17] = {nullptr};
     int gstate_step[4] = {0}, gstate_ref[17] = {0};
+    cudaEvent_t tev[3] = {nullptr, nullptr, nullptr};   // STRATA_Q4_MTP_TIMING: before the refresh, after it, after the draft steps
 
     bool body(int n, const float* d_R, const int* ids_dev, int mode, int pos0, const int* keep_dev, int* d_tok_out, const std::function<void(const char*)>& sec, std::string& err);
     bool draft_step(int j, std::string& err);
@@ -364,6 +365,7 @@ void Q4Mtp::destroy() {
     for (cudaGraphExec_t& g : I.gref) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
     for (int& v : I.gstate_step) v = 0;
     for (int& v : I.gstate_ref) v = 0;
+    for (cudaEvent_t& e : I.tev) if (e) { cudaEventDestroy(e); e = nullptr; }
     if (I.h_report) { cudaFreeHost(I.h_report); I.h_report = nullptr; }
     if (I.screen_buf) { cudaFree(I.screen_buf); I.screen_buf = nullptr; }
     if (I.emb_dev) { cudaFree(I.emb_dev); I.emb_dev = nullptr; }
@@ -639,12 +641,27 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
         gpu::scalar_sum(I.d_pn, sd.p0, sd.keep, 0, st);   // the next window starts here
         return true;
     };
+    bool tm = time_rounds;
+    for (cudaEvent_t& e : I.tev)
+        if (tm && !e && cudaEventCreate(&e) != cudaSuccess) { e = nullptr; tm = false; }
+    if (tm && !cu_ok(cudaEventRecord(I.tev[0], s), "timing event", err)) return false;
     if (!I.run_graph(I.gref[N], I.gstate_ref[N], refresh, err)) return false;
+    if (tm && !cu_ok(cudaEventRecord(I.tev[1], s), "timing event", err)) return false;
     for (int j = 1; j < I.K; ++j)
         if (!I.draft_step(j, err)) return false;
+    if (tm && !cu_ok(cudaEventRecord(I.tev[2], s), "timing event", err)) return false;
     gpu::pack_report(sd.keep, sd.am, I.d_dr, I.d_report, s, true);
     if (!cu_ok(cudaMemcpyAsync(I.h_report, I.d_report, 16 * sizeof(int), cudaMemcpyDeviceToHost, s), "report D2H", err) || !cu_ok(cudaStreamSynchronize(s), "spec round", err)) return false;
     std::memcpy(rep, I.h_report, 16 * sizeof(int));
+    if (tm) {
+        float a = 0, b = 0;
+        cudaEventElapsedTime(&a, I.tev[0], I.tev[1]);
+        cudaEventElapsedTime(&b, I.tev[1], I.tev[2]);
+        refresh_ms += a;
+        draft_ms += b;
+        refresh_ms_n[N] += a;
+        ++refresh_cnt_n[N];
+    }
     return true;
 }
 
@@ -774,6 +791,153 @@ void SpecDecoder::configure_ngram_from_env() {
     ngram_draft = std::max(0, std::min(15, env_int("STRATA_Q4_NGRAM_DRAFT", ngram_draft)));
     ngram_min = std::max(1, env_int("STRATA_Q4_NGRAM_MIN", ngram_min));
     ngram_max = std::max(ngram_min, env_int("STRATA_Q4_NGRAM_MAX", ngram_max));
+    ngram_hash = env_int("STRATA_Q4_NGRAM_HASH", ngram_hash ? 1 : 0) != 0;
+    ngram_check = env_int("STRATA_Q4_NGRAM_CHECK", ngram_check ? 1 : 0) != 0;
+    ngram_bucket = env_int("STRATA_Q4_NGRAM_BUCKET", ngram_bucket ? 1 : 0) != 0;
+    if (const char* b = std::getenv("STRATA_Q4_NGRAM_BUCKETS"); b && b[0]) {   // e.g. "5,9,15"
+        std::vector<int> v;
+        for (const char* p = b; *p;) {
+            char* e = nullptr;
+            const long x = std::strtol(p, &e, 10);
+            if (e == p) { ++p; continue; }
+            if (x >= 1 && x <= 15) v.push_back(static_cast<int>(x));
+            p = e;
+        }
+        std::sort(v.begin(), v.end());
+        v.erase(std::unique(v.begin(), v.end()), v.end());
+        if (!v.empty()) ngram_buckets = v;
+    }
+}
+
+int SpecDecoder::snap_draft(int cnt) const {
+    int nd = K_;   // the MTP window size is always warm
+    for (int b : ngram_buckets) if (b > nd && b <= cnt) nd = b;
+    return nd;
+}
+
+// ---- NgramIndex
+uint64_t NgramIndex::hash(const int* t, int n) {
+    uint64_t h = 0x9E3779B97F4A7C15ull * static_cast<uint64_t>(n + 1);
+    for (int i = 0; i < n; ++i) {
+        h ^= static_cast<uint32_t>(t[i]);
+        h *= 0xFF51AFD7ED558CCDull;
+        h ^= h >> 32;
+    }
+    h ^= h >> 29;
+    h *= 0xC4CEB9FE1A85EC53ull;
+    h ^= h >> 32;
+    return h ? h : 1;   // 0 marks an empty slot
+}
+
+size_t NgramIndex::find(const Table& T, uint64_t h) {
+    const size_t mask = T.key.size() - 1;
+    size_t i = static_cast<size_t>(h) & mask;
+    while (T.key[i] != 0 && T.key[i] != h) i = (i + 1) & mask;
+    return i;
+}
+
+void NgramIndex::grow(Table& T) {
+    const size_t cap = T.key.empty() ? 4096 : T.key.size() * 2;
+    std::vector<uint64_t> ok;
+    std::vector<int> ol;
+    ok.swap(T.key);
+    ol.swap(T.last);
+    T.key.assign(cap, 0);
+    T.last.assign(cap, -1);
+    for (size_t i = 0; i < ok.size(); ++i) {
+        if (ok[i] == 0) continue;
+        const size_t j = find(T, ok[i]);
+        T.key[j] = ok[i];
+        T.last[j] = ol[i];
+    }
+}
+
+void NgramIndex::configure(int min_n, int max_n) {
+    if (min_n == min_n_ && max_n == max_n_) return;
+    min_n_ = min_n;
+    max_n_ = max_n;
+    clear();
+}
+
+void NgramIndex::clear() {
+    tok_.clear();
+    tab_.assign(static_cast<size_t>(std::max(0, max_n_ - min_n_ + 1)), Table());
+}
+
+void NgramIndex::push(int tok) {
+    tok_.push_back(tok);
+    const int L = static_cast<int>(tok_.size());
+    for (int n = min_n_; n <= max_n_; ++n) {
+        const int s = L - n;   // the n-gram this token completes
+        if (s < 0) break;
+        Table& T = tab_[n - min_n_];
+        if ((T.used + 1) * 2 > T.key.size()) grow(T);
+        const uint64_t h = hash(tok_.data() + s, n);
+        const size_t i = find(T, h);
+        if (T.key[i] == 0) { T.key[i] = h; T.last[i] = -1; ++T.used; }
+        T.prev.push_back(T.last[i]);   // prev[s]
+        T.last[i] = s;
+    }
+}
+
+void NgramIndex::pop() {
+    const int L = static_cast<int>(tok_.size());
+    for (int n = min_n_; n <= max_n_; ++n) {
+        const int s = L - n;
+        if (s < 0) break;
+        Table& T = tab_[n - min_n_];
+        const size_t i = find(T, hash(tok_.data() + s, n));
+        T.last[i] = T.prev[s];   // s was the most recent start of its key (starts are removed newest first)
+        T.prev.pop_back();
+    }
+    tok_.pop_back();
+}
+
+void NgramIndex::sync(const std::vector<int>& seq, bool check_prefix) {
+    if (tab_.empty()) return;
+    if (check_prefix) {
+        size_t c = 0;
+        const size_t m = std::min(tok_.size(), seq.size());
+        while (c < m && tok_[c] == seq[c]) ++c;
+        if (c == 0 || c * 4 < tok_.size()) {   // little in common: rebuild
+            if (!tok_.empty()) clear();
+        } else {
+            while (tok_.size() > c) pop();
+        }
+    }
+    if (seq.size() > tok_.capacity()) tok_.reserve(std::max(seq.size(), tok_.capacity() * 2));   // geometric (an exact reserve per round would copy O(L))
+    for (size_t i = tok_.size(); i < seq.size(); ++i) push(seq[i]);
+}
+
+int NgramIndex::lookup(const std::vector<int>& seq, int max_draft, int* out, int* match_n) const {
+    const int L = static_cast<int>(seq.size());
+    *match_n = 0;
+    if (max_draft <= 0 || tab_.empty()) return 0;
+    for (int n = max_n_; n >= min_n_; --n) {
+        if (L < n + 1) continue;
+        const Table& T = tab_[n - min_n_];
+        if (T.key.empty()) continue;
+        const int* suf = seq.data() + (L - n);
+        const size_t i = find(T, hash(suf, n));
+        if (T.key[i] == 0) continue;
+        int best = 0, best_at = -1;
+        // the same occurrences, in the same order (most recent first), as the linear scan; the first one with a full continuation ends the walk
+        for (int st = T.last[i]; st >= 0; st = T.prev[st]) {
+            if (st > L - n - 1) continue;   // the suffix itself
+            bool eq = true;
+            for (int k = 0; k < n && eq; ++k) eq = seq[st + k] == suf[k];   // hash collisions
+            if (!eq) continue;
+            const int avail = std::min(max_draft, L - (st + n));
+            if (avail > best) { best = avail; best_at = st + n; }
+            if (best >= max_draft) break;
+        }
+        if (best > 0) {
+            for (int k = 0; k < best; ++k) out[k] = seq[best_at + k];
+            *match_n = n;
+            return best;
+        }
+    }
+    return 0;
 }
 
 int SpecDecoder::ngram_lookup(const std::vector<int>& seq, int min_n, int max_n, int max_draft, int* out, int* match_n) {
@@ -814,6 +978,12 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     static const bool adapt = [] { const char* e = std::getenv("STRATA_Q4_NGRAM_ADAPT"); return !(e && e[0] == '0'); }();
     static const bool ng_log = std::getenv("STRATA_Q4_NGRAM_LOG") != nullptr;
     if (ng_cap_ <= 0 || ng_cap_ > ngram_draft) ng_cap_ = ngram_draft;
+    const bool use_idx = ngram_draft > 0 && (ngram_hash || ngram_check);
+    if (use_idx) {
+        ng_idx_.configure(ngram_min, ngram_max);
+        ng_idx_.sync(seq, true);   // the caller may have changed seq since the last call (new request, plain-decoded tokens)
+    }
+    mtp_.time_rounds = [] { const char* e = std::getenv("STRATA_Q4_MTP_TIMING"); return e && e[0] == '1'; }();
     int win[16], rep[16], ng[16];
     std::vector<float> win_lg, copy;
     std::vector<int> scratch, hist;
@@ -828,19 +998,30 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
         bool use_ng = false;
         if (ngram_draft > 0) {
             int room = std::min({ng_cap_, limit - made - 1, eng_.opt.max_ctx - eng_.pos() - 1, 15});
-            int mn = 0;
-            const int cnt = room > 0 ? ngram_lookup(seq, ngram_min, ngram_max, room, ng, &mn) : 0;
+            int mn = 0, cnt = 0;
+            if (room > 0) {
+                if (use_idx) ng_idx_.sync(seq, false);   // append-only inside this loop
+                cnt = ngram_hash ? ng_idx_.lookup(seq, room, ng, &mn) : ngram_lookup(seq, ngram_min, ngram_max, room, ng, &mn);
+                if (ngram_check) {   // the other method must give the same drafts
+                    int ref[16], rmn = 0;
+                    const int rc = ngram_hash ? ngram_lookup(seq, ngram_min, ngram_max, room, ref, &rmn) : ng_idx_.lookup(seq, room, ref, &rmn);
+                    bool same = rc == cnt && rmn == mn;
+                    for (int j = 0; same && j < rc; ++j) same = ref[j] == ng[j];
+                    if (!same) { err = "ngram: hash index lookup differs from the linear scan at L=" + std::to_string(seq.size()); return false; }
+                }
+            }
             if (cnt > 0 && eng_.window_ok(cnt + 1)) {
                 const bool agree = ng[0] == dr_[0];
                 // agreeing with the MTP's first draft: worth it when it drafts further than MTP; disagreeing: only a long match overrides the MTP
                 use_ng = agree ? cnt > K : (mn >= trust_n && cnt >= 2);
-                if (use_ng) nd = cnt;
+                if (use_ng) nd = (ngram_bucket && cnt > K) ? snap_draft(cnt) : cnt;
             }
         }
         const int N = nd + 1;
         win[0] = seq.back();   // the pending token: emitted and counted, not yet fed
         for (int j = 0; j < nd; ++j) win[1 + j] = use_ng ? ng[j] : dr_[j];
         int keep = 1, next_tok = -1;
+        const double mtp_t0 = mtp_.refresh_ms + mtp_.draft_ms;
         if (!sampled) {
             if (!eng_.spec_launch(win, N, err)) return false;
             if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N, rep, err)) return false;
@@ -872,7 +1053,9 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N, rep, err)) return false;
         }
         const int acc = keep - 1;
+        const double mtp_round_ms = mtp_.refresh_ms + mtp_.draft_ms - mtp_t0;   // 0 unless STRATA_Q4_MTP_TIMING=1
         if (st) {
+            st->mtp_ms += mtp_round_ms;
             st->drafts_offered += nd;
             st->drafts_accepted += acc;
             if (use_ng) { ++st->ngram_rounds; st->ngram_offered += nd; st->ngram_accepted += acc; }
@@ -882,7 +1065,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             }
         }
         if (use_ng && adapt) ng_cap_ = acc == nd ? std::min(ngram_draft, ng_cap_ + 2) : std::min(ngram_draft, std::max(K + 1, acc + 2));
-        if (ng_log) std::fprintf(stderr, "ngram: %s nd=%d keep=%d cap=%d ms=%.2f\n", use_ng ? "NG " : "MTP", nd, keep, ng_cap_, std::chrono::duration<double, std::milli>(clk::now() - t0).count());
+        if (ng_log) std::fprintf(stderr, "ngram: %s nd=%d keep=%d cap=%d ms=%.2f mtp_gpu_ms=%.2f\n", use_ng ? "NG " : "MTP", nd, keep, ng_cap_, std::chrono::duration<double, std::milli>(clk::now() - t0).count(), mtp_round_ms);
         eng_.spec_finish(keep);
         mtp_pos_ = eng_.pos();
         for (int j = 0; j < K; ++j) dr_[j] = rep[5 + j];

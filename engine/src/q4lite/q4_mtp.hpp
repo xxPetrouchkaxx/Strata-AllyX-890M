@@ -71,6 +71,11 @@ public:
     uint64_t bytes() const;             // device bytes held (weights, experts, scratch, KV)
     std::string report() const;
     bool profile = false;               // --profile: sync between the sections of step() and keep per-section times
+    // STRATA_Q4_MTP_TIMING=1: GPU time (events) of the refresh window and of the draft steps 2..K of each graph round, summed here (SpecStats::mtp_ms)
+    bool time_rounds = false;
+    double refresh_ms = 0, draft_ms = 0;
+    double refresh_ms_n[17] = {0};      // by window size N
+    long refresh_cnt_n[17] = {0};
     std::string profile_report(bool reset = true);
 
 private:
@@ -98,6 +103,35 @@ struct SpecSampling {
 bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err);
 
 
+// Incremental hash index of the n-grams (n = min_n..max_n) of a token history, for the n-gram drafter.  Per n: an open-addressing table (64-bit n-gram hash -> the most
+// recent start position) and a chain prev[s] -> the previous start with the same hash (the LZ77 hash chain).  Appending a token indexes the n-grams it completes (O(max_n^2)).
+// lookup() returns EXACTLY what SpecDecoder::ngram_lookup (the linear scan) returns: the walk down the chain visits the same occurrences in the same (most recent first)
+// order and stops at the first one with a full continuation, which is at most max_draft + 1 steps back (O(1) in the history length, also at 256K).  Collisions are checked
+// token by token.  sync() brings the index to a history: appends, or truncates to the common prefix first when the history diverged (a new request).
+class NgramIndex {
+public:
+    void configure(int min_n, int max_n);   // clears when the range changes
+    void clear();
+    void sync(const std::vector<int>& seq, bool check_prefix);   // check_prefix = false: the caller guarantees the indexed tokens are a prefix of seq (append only)
+    int lookup(const std::vector<int>& seq, int max_draft, int* out, int* match_n) const;   // seq: the synced history
+    size_t size() const { return tok_.size(); }
+private:
+    struct Table {
+        std::vector<uint64_t> key;   // 0 = empty slot
+        std::vector<int> last;       // most recent start of the key (-1 after a truncation removed all)
+        std::vector<int> prev;       // [start] -> previous start with the same key, -1 = none
+        size_t used = 0;
+    };
+    int min_n_ = 0, max_n_ = -1;
+    std::vector<int> tok_;
+    std::vector<Table> tab_;         // [n - min_n_]
+    static uint64_t hash(const int* t, int n);
+    static size_t find(const Table& T, uint64_t h);   // the slot of h, or the empty slot where it would go
+    static void grow(Table& T);
+    void push(int tok);
+    void pop();
+};
+
 // The cycle as an object (CLI loops and --serve).  One per engine + drafter.  The caller prefills with Q4Engine::forward chunk by chunk and calls chunk() after each non-last chunk
 // (next_tok = the first token of the next chunk) and start() after the last one's forward, once the first token is known; the drafter's rows need the engine's streams of that
 // forward, so nothing else may run on the engine in between.  decode() then runs rounds: seq = the history INCLUDING the pending token (emitted, counted in `made`, not yet fed);
@@ -112,6 +146,11 @@ public:
     // ngram_min..ngram_max tokens of the sequence (prompt + output) occurred earlier, the tokens that followed that occurrence (up to ngram_draft) are the drafts of the
     // round; otherwise the MTP drafts (K).  ngram_draft = 0: off.  Env: STRATA_Q4_NGRAM=1 (on), STRATA_Q4_NGRAM_DRAFT / _MIN / _MAX.
     int ngram_draft = 0, ngram_min = 3, ngram_max = 5;
+    // STRATA_Q4_NGRAM_HASH=1 (default): the lookup through the incremental NgramIndex (O(1) per round), 0: the linear scan (A/B reference).
+    // STRATA_Q4_NGRAM_CHECK=1: both, and an error when they differ.  STRATA_Q4_NGRAM_BUCKET=1 (default): an n-gram draft count above K snaps down to the
+    // largest of ngram_buckets (STRATA_Q4_NGRAM_BUCKETS, default 4,5,7,11,15) that fits, so only a handful of verify / refresh window sizes get warmed up and graph-captured.
+    bool ngram_hash = true, ngram_check = false, ngram_bucket = true;
+    std::vector<int> ngram_buckets{4, 5, 7, 11, 15};
     void configure_ngram_from_env();
     // the drafts of the n-gram lookup for the history seq (the pending token included): count (0 = no match), up to max_draft ids in out; *match_n = the matched suffix length
     static int ngram_lookup(const std::vector<int>& seq, int min_n, int max_n, int max_draft, int* out, int* match_n);
@@ -129,6 +168,8 @@ private:
     int dr_[4] = {0, 0, 0, 0};
     int mtp_pos_ = 0;
     int ng_cap_ = 0;   // adaptive n-gram draft length (shrinks after rejections, grows after full acceptance)
+    NgramIndex ng_idx_;
+    int snap_draft(int cnt) const;   // the bucketed n-gram draft count (cnt > K)
 };
 
 }  // namespace strata::q4lite
