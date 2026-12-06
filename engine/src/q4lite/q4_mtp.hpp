@@ -33,6 +33,7 @@ struct SpecStats {
     long tried[4] = {0, 0, 0, 0};     // tried[j]: rounds in which draft j + 1 was compared (all earlier ones accepted)
     long drafts_offered = 0, drafts_accepted = 0;   // all draft tokens put into verify windows / accepted by the target (MTP + n-gram)
     long ngram_rounds = 0, ngram_offered = 0, ngram_accepted = 0;   // the n-gram (prompt-lookup) drafter's share
+    long ngram_chained = 0, chained_offered = 0, chained_accepted = 0;   // of those: MTP -> n-gram chained rounds (drafts = MTP prefix + n-gram continuation of it)
     double verify_ms = 0, mtp_ms = 0, total_ms = 0, launch_ms = 0;   // graph mode: GPU time of the window + commit graphs (incl. the PLE gather idle), of the drafter graphs, host time of spec_launch
 };
 
@@ -114,6 +115,9 @@ public:
     void clear();
     void sync(const std::vector<int>& seq, bool check_prefix);   // check_prefix = false: the caller guarantees the indexed tokens are a prefix of seq (append only)
     int lookup(const std::vector<int>& seq, int max_draft, int* out, int* match_n) const;   // seq: the synced history
+    // the same lookup for the VIRTUAL history seq + ext[0..m-1] (speculative tokens; the index is not changed): the suffix of the virtual history is matched against
+    // the indexed n-grams of seq, the continuation is read from seq (at most up to its end)
+    int lookup_ext(const std::vector<int>& seq, const int* ext, int m, int max_draft, int* out, int* match_n) const;
     size_t size() const { return tok_.size(); }
 private:
     struct Table {
@@ -151,6 +155,10 @@ public:
     // largest of ngram_buckets (STRATA_Q4_NGRAM_BUCKETS, default 4,5,7,11,15) that fits, so only a handful of verify / refresh window sizes get warmed up and graph-captured.
     bool ngram_hash = true, ngram_check = false, ngram_bucket = true;
     std::vector<int> ngram_buckets{4, 5, 7, 11, 15};
+    // STRATA_Q4_NGRAM_CHAIN=1 (default): when the direct n-gram draft is not taken, try the n-gram continuation of the virtual history seq + MTP drafts dr[0..m-1]
+    // (m = K..1, the longest chained draft wins); taken when the matched n-gram length >= ngram_chain_trust (STRATA_Q4_NGRAM_CHAIN_TRUST, default 3) and >= 2 tokens follow.
+    bool ngram_chain = true;
+    int ngram_chain_trust = 3;
     void configure_ngram_from_env();
     // the drafts of the n-gram lookup for the history seq (the pending token included): count (0 = no match), up to max_draft ids in out; *match_n = the matched suffix length
     static int ngram_lookup(const std::vector<int>& seq, int min_n, int max_n, int max_draft, int* out, int* match_n);
