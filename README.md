@@ -47,12 +47,13 @@ All 6 commits are verified 100% lossless on greedy (`temp=0.0`) outputs:
 
 ## Built-in VRAM/RAM Presets & Quick Start
 
-`scripts/allyx/start_strata_qwen4.ps1` includes 3 ready-to-use presets tailored to BIOS VRAM/RAM splits on 24GB handheld APUs:
+`scripts/allyx/start_strata_qwen4.ps1` includes 4 ready-to-use presets tailored to BIOS VRAM/RAM splits on 24GB handheld APUs:
 
 | Preset | BIOS VRAM / RAM | Max Context | KV Cache / Pack | Best For |
 | :--- | :--- | :--- | :--- | :--- |
 | **`Server16G`** (default) | 16GB / 8GB | **256K** (`262,144`) *320K verified* | `int8` / `NO_PACK=1` | Long-context & local LLM server |
 | **`Hybrid14G`** | 14GB / 10GB | **128K** (`131,072`) | `int8` / `NO_PACK=1` | Extra Windows RAM headroom + 128K ctx |
+| **`Compact12G`** | 12GB / 12GB (or 12GB dGPU) | **64K** (`65,536`) | `int8` / `NO_PACK=1` | 12GB VRAM GPUs / max system RAM |
 | **`Fast64K`** | 16GB / 8GB | **64K** (`65,536`) | `fp16` / `Packed S8 ON` | Peak short/medium-context speed |
 
 ### Launch Commands (Windows PowerShell)
@@ -63,6 +64,9 @@ All 6 commits are verified 100% lossless on greedy (`temp=0.0`) outputs:
 
 # 14GB/10GB preset (128K / int8 KV)
 .\scripts\allyx\start_strata_qwen4.ps1 -Preset Hybrid14G -QuietGPU
+
+# 12GB/12GB or 12GB VRAM GPU preset (64K / int8 KV)
+.\scripts\allyx\start_strata_qwen4.ps1 -Preset Compact12G -QuietGPU
 
 # 64K peak-speed preset (64K / fp16 KV)
 .\scripts\allyx\start_strata_qwen4.ps1 -Preset Fast64K -QuietGPU

@@ -41,14 +41,15 @@
 
 ---
 
-## 3 種類の VRAM/RAM プリセットと起動方法
+## 4 種類の VRAM/RAM プリセットと起動方法
 
-`scripts/allyx/start_strata_qwen4.ps1` に、BIOS の VRAM 割り当て設定（16GB/8GB・14GB/10GB）に合わせた 3 つのプリセットを用意しています。
+`scripts/allyx/start_strata_qwen4.ps1` に、BIOS の VRAM 割り当て設定（16GB/8GB・14GB/10GB・12GB/12GB）や 12GB GPU に合わせた 4 つのプリセットを用意しています。
 
 | プリセット | 推奨 VRAM / RAM | コンテクスト上限 | KV キャッシュ / Pack | 用途 |
 | :--- | :--- | :--- | :--- | :--- |
 | **`Server16G`**（既定） | 16GB / 8GB | **256K** (`262,144`) ※320K 可 | `int8` / `NO_PACK=1` | 長文読解・ローカル LLM サーバー常用 |
 | **`Hybrid14G`** | 14GB / 10GB | **128K** (`131,072`) | `int8` / `NO_PACK=1` | Windows RAM に余裕を持たせつつ 128K 対応 |
+| **`Compact12G`** | 12GB / 12GB（または12GB GPU） | **64K** (`65,536`) | `int8` / `NO_PACK=1` | 12GB VRAM GPU・RAM重視運用 |
 | **`Fast64K`** | 16GB / 8GB | **64K** (`65,536`) | `fp16` / `Packed S8 ON` | 64K 以内の短〜中文でピーク速度重視 |
 
 ### 起動コマンド（Windows PowerShell）
@@ -59,6 +60,9 @@
 
 # 14GB/10GB プリセット（128K / int8 KV）
 .\scripts\allyx\start_strata_qwen4.ps1 -Preset Hybrid14G -QuietGPU
+
+# 12GB/12GB または 12GB VRAM GPU プリセット（64K / int8 KV）
+.\scripts\allyx\start_strata_qwen4.ps1 -Preset Compact12G -QuietGPU
 
 # 64K 最速プリセット（64K / fp16 KV）
 .\scripts\allyx\start_strata_qwen4.ps1 -Preset Fast64K -QuietGPU

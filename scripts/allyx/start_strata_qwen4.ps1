@@ -14,11 +14,13 @@
   Presets (-Preset):
     Server16G (default) 16GB VRAM / 8GB RAM:  256K ctx (262,144), --kv int8, STRATA_Q4_NO_PACK=1, --vram-reserve 1600
     Hybrid14G           14GB VRAM / 10GB RAM: 128K ctx (131,072), --kv int8, STRATA_Q4_NO_PACK=1, --vram-reserve 1600
+    Compact12G          12GB VRAM / 12GB RAM (or 12GB dGPU): 64K ctx (65,536), --kv int8, STRATA_Q4_NO_PACK=1, --vram-reserve 1024
     Fast64K             16GB VRAM short/med:   64K ctx (65,536),  --kv fp16, packed S8 ON (peak speed)
 
   Usage:
     .\start_strata_qwen4.ps1                       # Server16G preset (256K int8)
     .\start_strata_qwen4.ps1 -Preset Hybrid14G     # Hybrid14G preset (128K int8)
+    .\start_strata_qwen4.ps1 -Preset Compact12G    # Compact12G preset (64K int8, 12GB VRAM)
     .\start_strata_qwen4.ps1 -Preset Fast64K       # Fast64K preset (64K fp16)
     .\start_strata_qwen4.ps1 -QuietGPU             # #1 GPU contention guard: list GPU-heavy apps, offer to close them, switch to the Turbo power plan
     .\start_strata_qwen4.ps1 -QuietGPU -Force      # ... close them without asking
@@ -28,17 +30,17 @@
 #>
 [CmdletBinding()]
 param(
-  [ValidateSet('Server16G','Hybrid14G','Fast64K')]
+  [ValidateSet('Server16G','Hybrid14G','Compact12G','Fast64K')]
   [string]$Preset = 'Server16G',
   [switch]$QuietGPU,
   [switch]$Force,
   [switch]$NoNgram,
   [switch]$AllowChinese,        # do not ban the Chinese-only tokens (ban_tokens_zh.txt)
   [int]$Port = 8080,
-  [int]$Ctx = 0,                # 0 = use preset default (262144 / 131072 / 65536)
+  [int]$Ctx = 0,                # 0 = use preset default (262144 / 131072 / 65536 / 65536)
   [ValidateSet('','fp16','int8','q4')]
-  [string]$Kv = '',             # empty = use preset default (int8 / int8 / fp16)
-  [int]$VramReserve = 0,        # 0 = use preset default (1600 / 1600 / 2048 MiB)
+  [string]$Kv = '',             # empty = use preset default (int8 / int8 / int8 / fp16)
+  [int]$VramReserve = 0,        # 0 = use preset default (1600 / 1600 / 1024 / 2048 MiB)
   [int]$Spec = 2,
   [int]$GpuBusyPct = 10,        # -QuietGPU: a process using more than this % of a GPU engine counts as heavy
   [int]$GpuMemMiB = 768         # ... or holding more than this much GPU memory (dedicated + shared)
@@ -49,6 +51,7 @@ $ErrorActionPreference = 'Stop'
 $presetMap = @{
   Server16G = @{ Ctx = 262144; Kv = 'int8'; VramReserve = 1600; NoPack = '1' }
   Hybrid14G = @{ Ctx = 131072; Kv = 'int8'; VramReserve = 1600; NoPack = '1' }
+  Compact12G = @{ Ctx = 65536; Kv = 'int8'; VramReserve = 1024; NoPack = '1' }
   Fast64K   = @{ Ctx = 65536;  Kv = 'fp16'; VramReserve = 2048; NoPack = '0' }
 }
 $p = $presetMap[$Preset]
