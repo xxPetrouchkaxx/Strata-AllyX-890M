@@ -77,10 +77,17 @@
 
 # 64K 最速プリセット（64K / fp16 KV）
 .\scripts\allyx\start_strata_qwen4.ps1 -Preset Fast64K -QuietGPU
+
+# オプション: Loop モード（既定 2 パス、-LoopPasses N で変更）
+# models\Qwen4-35B-A3B-Loop.safetensors（140.5 MiB）が必要
+.\scripts\allyx\start_strata_qwen4.ps1 -Preset Server16G -Loop -QuietGPU
 ```
 
 - `-QuietGPU` を付けると、iGPU とメモリを取り合う常駐アプリを検出し、Windows 電源プランを自動的に **Turbo** へ切り替えます（終了時に元のプランへ復元）。
 - 簡体字抑制をオフにしたい場合は `-AllowChinese` を指定してください。
+- `-Loop` / `-LoopPasses N`（任意）はループパスを有効化します（`--loop N --loop-file Qwen4-35B-A3B-Loop.safetensors --loop-coda auto`）。MTP 投機デコードと HIP グラフは自動的に無効になります。
+
+**Ally X での Loop モード A/B（論理パズル・`<think>` モード）:** `-Loop`（2 パス）を有効にすると生の decode 速度は下がる（**22.8 → 13.4 tok/s**）一方、思考／出力トークンがほぼ半減（**1,241 → 631 tok、-49.2%**）し、純粋な生成時間は短縮されました（**54.4 秒 → 47.1 秒**）。`<think>` 推論向けのオプトインとして推奨し、通常の対話やコード編集では Loop を **OFF**（最大 **50.1 tok/s**）のままにしてください。
 
 ---
 

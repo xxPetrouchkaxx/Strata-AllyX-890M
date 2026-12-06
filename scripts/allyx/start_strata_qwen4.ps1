@@ -26,6 +26,7 @@
     .\start_strata_qwen4.ps1 -QuietGPU -Force      # ... close them without asking
     .\start_strata_qwen4.ps1 -NoNgram -Port 8081   # MTP only, other port
     .\start_strata_qwen4.ps1 -AllowChinese         # no Chinese-token ban (STRATA_Q4_BAN_TOKENS unset)
+    .\start_strata_qwen4.ps1 -Loop -LoopPasses 2   # loop mode (Qwen4-35B-A3B-Loop.safetensors), no MTP/spec, STRATA_Q4_GRAPH=0
   The previous power plan is restored when the server stops (Ctrl+C).
 #>
 [CmdletBinding()]
@@ -42,6 +43,8 @@ param(
   [string]$Kv = '',             # empty = use preset default (int8 / int8 / int8 / fp16)
   [int]$VramReserve = 0,        # 0 = use preset default (1600 / 1600 / 1024 / 2048 MiB)
   [int]$Spec = 2,
+  [switch]$Loop,                # loop mode: --loop N --loop-file <Loop.safetensors> --loop-coda auto (no MTP/spec, HIP graphs off)
+  [int]$LoopPasses = 2,         # -Loop: number of loop passes
   [int]$GpuBusyPct = 10,        # -QuietGPU: a process using more than this % of a GPU engine counts as heavy
   [int]$GpuMemMiB = 768         # ... or holding more than this much GPU memory (dedicated + shared)
 )
@@ -72,10 +75,12 @@ $Py     = "$Strata\terminal\.venv\Scripts\python.exe"
 $Server = "$Strata\terminal\serve\server.py"
 $Cfg    = 'C:\llm\strata_qwen4_cfg.json'
 $BanZh  = "$Models\ban_tokens_zh.txt"
+$LoopFile = "$Models\Qwen4-35B-A3B-Loop.safetensors"
 
 foreach ($f in @($Exe, $Model, $Mtp, $Ple, $Py, $Server)) {
   if (-not (Test-Path $f)) { Write-Host "missing: $f" -ForegroundColor Red; exit 1 }
 }
+if ($Loop -and -not (Test-Path $LoopFile)) { Write-Host "missing loop file: $LoopFile (-Loop needs it)" -ForegroundColor Red; exit 1 }
 
 # ---------------------------------------------------------------- #1 GPU contention guard
 # processes that must never be closed
@@ -186,6 +191,9 @@ if (Get-Process -Name 'strata-q4-lite' -ErrorAction SilentlyContinue) {
 
 # ---------------------------------------------------------------- server config
 $engArgs = @('--model', $Model, '--ple-gguf', $Ple, '--max-ctx', "$Ctx", '--kv', $Kv, '--vram-reserve', "$VramReserve", '--mtp', $Mtp, '--spec', "$Spec")
+if ($Loop) {
+  $engArgs = @('--model', $Model, '--ple-gguf', $Ple, '--max-ctx', "$Ctx", '--kv', $Kv, '--vram-reserve', "$VramReserve", '--loop', "$LoopPasses", '--loop-file', $LoopFile, '--loop-coda', 'auto')
+}
 $envs = [ordered]@{
   STRATA_Q4_GRAPH       = '1'
   STRATA_Q4_HIPBLAS     = '1'
@@ -193,6 +201,7 @@ $envs = [ordered]@{
   STRATA_Q4_NO_PACK     = $NoPack
   PATH                  = "$Dist\rocm\bin;$env:PATH"
 }
+if ($Loop) { $envs['STRATA_Q4_GRAPH'] = '0' }
 # #3 n-gram lookahead: via env (server.py drops engine flags it does not know, e.g. --ngram-spec; the CLI takes --ngram-spec)
 if (-not $NoNgram) { $envs['STRATA_Q4_NGRAM'] = '1'; $envs['STRATA_Q4_NGRAM_HASH'] = '1'; $envs['STRATA_Q4_NGRAM_BUCKET'] = '1'; $envs['STRATA_Q4_NGRAM_ADAPT'] = '0'; $envs['STRATA_Q4_NGRAM_DRAFT'] = '7'; $envs['STRATA_Q4_NGRAM_CHAIN'] = '0' } else { $envs['STRATA_Q4_NGRAM'] = '0' }
 # Japanese-safe Chinese-token suppression (on by default; -AllowChinese = off)
@@ -207,9 +216,11 @@ $cfgObj = [ordered]@{
 $cfgObj | ConvertTo-Json -Depth 4 | Set-Content -Path $Cfg -Encoding UTF8
 
 $mode = if ($NoNgram) { 'MTP K=' + $Spec } else { 'MTP K=' + $Spec + ' + n-gram lookahead' }
+if ($Loop) { $mode = "loop ${LoopPasses}p" + $(if ($NoNgram) { '' } else { ' + n-gram lookahead' }) }
 if ($banOn) { $mode += ', zh-ban on' } else { $mode += ', zh-ban off' }
 $packLabel = if ($NoPack -eq '1') { 'no-pack' } else { 'packed-s8' }
-Write-Host "Starting Qwen4-35B-A3B Compact [Preset: $Preset] (HIP graphs, $mode, ctx $Ctx, kv $Kv, $packLabel, reserve ${VramReserve}MiB)..." -ForegroundColor Cyan
+$graphLabel = if ($Loop) { 'no HIP graphs' } else { 'HIP graphs' }
+Write-Host "Starting Qwen4-35B-A3B Compact [Preset: $Preset] ($graphLabel, $mode, ctx $Ctx, kv $Kv, $packLabel, reserve ${VramReserve}MiB)..." -ForegroundColor Cyan
 Write-Host "API / Web UI: http://127.0.0.1:$Port  (config $Cfg)" -ForegroundColor Green
 Set-Location "$Strata\terminal\serve"
 try {

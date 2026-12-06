@@ -84,10 +84,17 @@ All 8 commits are verified 100% lossless on greedy (`temp=0.0`) outputs:
 
 # English / multilingual use (disable the Japanese-focused Chinese token ban)
 .\scripts\allyx\start_strata_qwen4.ps1 -Preset Server16G -QuietGPU -AllowChinese
+
+# Optional Loop mode (2 passes by default; change with -LoopPasses N)
+# Requires models\Qwen4-35B-A3B-Loop.safetensors (140.5 MiB)
+.\scripts\allyx\start_strata_qwen4.ps1 -Preset Server16G -Loop -QuietGPU
 ```
 
 - `-QuietGPU` detects background apps competing for the Radeon 890M iGPU and automatically switches the Windows power plan to **Turbo** (restoring the previous plan on exit).
 - Override any preset parameter directly with `-Ctx`, `-Kv`, or `-VramReserve` (e.g., `-Preset Server16G -Ctx 327680`).
+- `-Loop` / `-LoopPasses N` (opt-in) runs the model with loop passes (`--loop N --loop-file Qwen4-35B-A3B-Loop.safetensors --loop-coda auto`); MTP speculation and HIP graphs are disabled automatically.
+
+**Loop mode A/B on Ally X (logic puzzle, `<think>` mode):** enabling `-Loop` (2 passes) lowers raw decode speed (**22.8 -> 13.4 tok/s**), but cut thinking/output tokens nearly in half (**1,241 -> 631 tok, -49.2%**), shortening pure generation time (**54.4 s -> 47.1 s**). Recommended as an opt-in for `<think>` reasoning; keep Loop **OFF** for normal chat and code editing (up to **50.1 tok/s**).
 
 ---
 
