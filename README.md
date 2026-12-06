@@ -11,7 +11,7 @@ Windows 11 / AMD HIP (`gfx1150`, RDNA 3.5) optimizations for running **Qwen4-35B
 Forked from [Niko1221/Strata](https://github.com/Niko1221/Strata) under the original **MIT License**.
 
 - **2K Prefill + MTP**: **`426.2 tok/s`** (`4.69 s` — **5.9×** faster than `llama.cpp` Vulkan, **2.7×** faster than stock `strata-q4-lite`)
-- **Code-Edit Decode**: **`45.8 tok/s`** (peak `47.6 tok/s` via lossless N-gram + MTP K=2 hybrid speculation)
+- **Code-Edit Decode**: **`49.4 tok/s`** (up from `45.8 tok/s`) via lossless N-gram + MTP K=2 hybrid speculation with O(1) hash-indexed N-gram lookup, bucketed windows and MTP → N-gram chained drafts
 - **Long Context**: **`256K` daily preset / up to `320K` verified** (`--kv int8`, all 10,240 experts resident in VRAM; **`340.8 tok/s`** prefill at 28K tokens with **4/4 = 100%** Needle-in-a-Haystack retrieval)
 - **Zero-Regression Verification**: Identical greedy output (`64/64` tokens `IDENTICAL`) across 2K / LRU / code-edit benchmarks, and matching pass/fail across 6 domains vs stock 64K `fp16` (**1.96×** faster 8K prefill)
 - **Optional Language-Safe GPU Logit Mask**: Zero-overhead (`~0.1%`) GPU token ban (`STRATA_Q4_BAN_TOKENS`) eliminating non-JIS simplified Chinese character leaks in Japanese outputs (`3 → 0` chars; disable with `-AllowChinese`)
@@ -28,11 +28,20 @@ Forked from [Niko1221/Strata](https://github.com/Niko1221/Strata) under the orig
 
 ![Long-Context & 6-Domain Eval (EN)](docs/images/benchmark_longctx_eval_card_en.png)
 
+### 3. 30-Minute Sustained Thermal & Throughput Test
+
+![30-Minute Sustained Thermal & Throughput Test](docs/images/benchmark_30min_thermal_card.png)
+
+- **Load**: **30.7 min** of continuous generation (**49,051 tokens**, 7 phases alternating from-scratch and code-edit, 0 errors), AC + Turbo, `Server16G` preset (256K `int8`)
+- **Temperature**: steady **`79.0°C`** after an initial peak of `86.9°C`
+- **Throttling**: cold vs 25-min warm from-scratch decode **`24.9 → 24.3 tok/s` (`-2.4%`)** — virtually no thermal throttling
+- **Final phase (25–30 min, 9.7K-token code edit)**: **`350.5 tok/s`** prefill / **`33.1 tok/s`** decode
+
 ---
 
-## 6 Custom Optimizations Over Stock `strata-q4-lite`
+## 8 Custom Optimizations Over Stock `strata-q4-lite`
 
-All 6 commits are verified 100% lossless on greedy (`temp=0.0`) outputs:
+All 8 commits are verified 100% lossless on greedy (`temp=0.0`) outputs:
 
 | # | Commit | Env / Flag | Optimization | Measured Impact |
 | :--- | :--- | :--- | :--- | :--- |
@@ -42,6 +51,8 @@ All 6 commits are verified 100% lossless on greedy (`temp=0.0`) outputs:
 | 4 | `4fb53e7` | `STRATA_Q4_HIPBLAS=1` / `STRATA_Q4_BAN_TOKENS` | `hipBLASLt` for Prefill Dense projections + GPU token-ban logit mask | Dense **`3,287 → 1,074 ms` (3.1×)**, 0 CJK leaks |
 | 5 | `fbc904f` | `STRATA_Q4_MTP_HIPBLAS=1` | `hipBLASLt` (`gpu::blas_dense_f32`) for MTP Prefill Dense projections | 2K `prefill+mtp` **`7.20 → 6.52 s`** |
 | 6 | `fb7e523` | `STRATA_Q4_GDN_WMMA=1` + `STRATA_Q4_MOE_TC_MODE=4` | `gfx11` wave32 chunked WMMA for 30L GDN recurrence + single-pass FP16 WMMA MoE | GDN **`1,314 → 218 ms` (6.0×)**, MoE **`1.45×`**, total **`4.69 s (426.2 tok/s)`** |
+| 7 | `14bafa1` | `STRATA_Q4_NGRAM_HASH=1` + `STRATA_Q4_NGRAM_BUCKET=1` | O(1) incremental hash-indexed N-gram lookup + bucketed N-gram windows `{4, 5, 7, 11, 15}` | 256K lookup miss **`387 µs → 0.02 µs`**, decode **+3.8% to +4.3%** on 2K / code / 8K (code-edit up to **`49.4 tok/s`**), 100% `IDENTICAL` |
+| 8 | `464a0de` | `STRATA_Q4_NGRAM_CHAIN=1` (`TRUST=3`; disable with `=0`) | MTP → N-gram hybrid chained drafts | Higher tokens/round on all 3 workloads, **+0.6–1.0%** on 2K / 8K |
 
 ---
 

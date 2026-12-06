@@ -7,7 +7,7 @@
 **ROG Xbox Ally X（Ryzen AI Z2 Extreme / Radeon 890M `gfx1150` / 24GB LPDDR5X-8000）** 上で、35B MoE + 20B PLE + 2B MTP 構成の **Qwen4-35B-A3B** を実用的な速度と長文コンテクストで動かすための AMD HIP 最適化フォークです。
 
 - **2K Prefill + MTP**: **`426.2 tok/s`**（`4.69 s` — `llama.cpp` Vulkan 比 **5.9×**、初期 `strata-q4-lite` 比 **2.7×**）
-- **コード編集 Decode**: **`45.8 tok/s`**（最大 `47.6 tok/s` — N-gram + MTP K=2 ハイブリッド投機、完全ロスレス）
+- **コード編集 Decode**: **`49.4 tok/s`**（従来 `45.8 tok/s` — N-gram + MTP K=2 ハイブリッド投機に O(1) ハッシュ索引・バケット窓・MTP→N-gram 連結ドラフトを追加、完全ロスレス）
 - **長文コンテクスト**: **`256K` 常用プリセット / 最大 `320K` 起動検証済**（`--kv int8`・全 10,240 エキスパート VRAM 常駐、28K 入力でも `340.8 tok/s`・Needle 正答率 **4/4 = 100%**）
 - **日本語品質**: GPU ロジットマスク（22,248 トークン）で非 JIS 簡体字混入を **0 文字** に抑制（速度低下約 `0.1%`）
 - **精度劣化ゼロ**: 標準 64K `fp16`（最適化 OFF）との 6 分野比較で推論精度一致（**5/6 vs 5/6**、8K Prefill **1.96× 高速化**）
@@ -24,9 +24,18 @@
 
 ![Long-Context & 6-Domain Eval](docs/images/benchmark_longctx_eval_card.png)
 
+### 3. 30分間連続サーマル＆推論速度検証
+
+![30-Minute Sustained Thermal & Throughput Test](docs/images/benchmark_30min_thermal_card.png)
+
+- **負荷条件**: **30.7 分間**の連続生成（**49,051 トークン**・新規生成／コード編集を交互に 7 フェーズ・エラー 0）、AC 給電 + Turbo、`Server16G` プリセット（256K `int8`）
+- **温度**: 初期ピーク `86.9°C` の後、**`79.0°C`** で安定
+- **サーマルスロットリング**: 新規生成 Decode が開始直後 vs 25 分後で **`24.9 → 24.3 tok/s`（`-2.4%`）** — 速度低下はほぼなし
+- **最終フェーズ（25〜30 分・9.7K トークンのコード編集）**: Prefill **`350.5 tok/s`** / Decode **`33.1 tok/s`**
+
 ---
 
-## 標準 `strata-q4-lite` からの 6 つの最適化（すべて完全ロスレス検証済）
+## 標準 `strata-q4-lite` からの 8 つの最適化（すべて完全ロスレス検証済）
 
 | # | コミット | 環境変数 / 設定 | 内容 | 効果（実測） |
 | :--- | :--- | :--- | :--- | :--- |
@@ -36,6 +45,8 @@
 | 4 | `4fb53e7` | `STRATA_Q4_HIPBLAS=1` / `STRATA_Q4_BAN_TOKENS` | Prefill Dense 射影の `hipBLASLt` 化 + GPU 簡体字ロジットマスク（22,248 ID） | Dense **`3,287 → 1,074 ms`（3.1×）**・簡体字 **0 文字** |
 | 5 | `fbc904f` | `STRATA_Q4_MTP_HIPBLAS=1` | MTP Prefill Dense 射影にも `hipBLASLt`（`gpu::blas_dense_f32`）を適用 | 2K `prefill+mtp` **`7.20 → 6.52 s`** |
 | 6 | `fb7e523` | `STRATA_Q4_GDN_WMMA=1` + `STRATA_Q4_MOE_TC_MODE=4` | 30層 GDN recurrence を `gfx11` wave32 チャンク WMMA 化 + MoE 単一パス FP16 WMMA | GDN **`1,314 → 218 ms`（6.0×）**・MoE **`1.45×`**・総計 **`4.69 s (426.2 tok/s)`** |
+| 7 | `14bafa1` | `STRATA_Q4_NGRAM_HASH=1` + `STRATA_Q4_NGRAM_BUCKET=1` | N-gram 検索を O(1) インクリメンタルハッシュ索引化 + バケット窓 `{4, 5, 7, 11, 15}` | 256K 検索ミス **`387 µs → 0.02 µs`**、2K / コード / 8K で Decode **+3.8〜+4.3%**（コード編集 最大 **`49.4 tok/s`**）、100% `IDENTICAL` |
+| 8 | `464a0de` | `STRATA_Q4_NGRAM_CHAIN=1`（`TRUST=3`、`=0` で無効化） | MTP → N-gram ハイブリッド連結ドラフト | 3 種すべてのワークロードで 1 ラウンドあたりの採択トークン数が増加、2K / 8K で **+0.6〜1.0%** |
 
 ※ すべての最適化で 2K / LRU / コード編集プロンプトの greedy 出力（`temp=0.0`）が **64/64 トークン完全一致（IDENTICAL）** することを確認済みです。
 
