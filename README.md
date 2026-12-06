@@ -39,9 +39,9 @@ Forked from [Niko1221/Strata](https://github.com/Niko1221/Strata) under the orig
 
 ---
 
-## 8 Custom Optimizations Over Stock `strata-q4-lite`
+## 9 Custom Optimizations Over Stock `strata-q4-lite`
 
-All 8 commits are verified 100% lossless on greedy (`temp=0.0`) outputs:
+All 9 commits are verified 100% lossless on greedy (`temp=0.0`) outputs (#9 only changes sampled requests, `temperature > 0`; greedy output is untouched):
 
 | # | Commit | Env / Flag | Optimization | Measured Impact |
 | :--- | :--- | :--- | :--- | :--- |
@@ -53,6 +53,7 @@ All 8 commits are verified 100% lossless on greedy (`temp=0.0`) outputs:
 | 6 | `fb7e523` | `STRATA_Q4_GDN_WMMA=1` + `STRATA_Q4_MOE_TC_MODE=4` | `gfx11` wave32 chunked WMMA for 30L GDN recurrence + single-pass FP16 WMMA MoE | GDN **`1,314 → 218 ms` (6.0×)**, MoE **`1.45×`**, total **`4.69 s (426.2 tok/s)`** |
 | 7 | `14bafa1` | `STRATA_Q4_NGRAM_HASH=1` + `STRATA_Q4_NGRAM_BUCKET=1` | O(1) incremental hash-indexed N-gram lookup + bucketed N-gram windows `{4, 5, 7, 11, 15}` | 256K lookup miss **`387 µs → 0.02 µs`**, decode **+3.8% to +4.3%** on 2K / code / 8K (code-edit up to **`49.4 tok/s`**), 100% `IDENTICAL` |
 | 8 | `464a0de` | `STRATA_Q4_NGRAM_CHAIN=1` (`TRUST=3`; disable with `=0`) | MTP → N-gram hybrid chained drafts | Higher tokens/round on all 3 workloads, **+0.6–1.0%** on 2K / 8K |
+| 9 | `fd88e1c` | `STRATA_Q4_THINK_TEMP=0.9` + `STRATA_Q4_ANSWER_TEMP=0.6` (launcher `-ThinkTemp` / `-AnswerTemp`; `-ThinkTemp 0` disables) | Dynamic Thinking/Answer Temperature Split (inspired by `@raspy135`): switches temperature at `</think>`, even mid-verify-window in speculative decoding; zero speed/VRAM overhead | Total reasoning tokens **`5,793 → 4,470` (-22.8%)** across 4 thinking problems (**`4/4` pass**), with MTP K=2 + N-gram + HIP graphs still active |
 
 ---
 
@@ -91,6 +92,7 @@ All 8 commits are verified 100% lossless on greedy (`temp=0.0`) outputs:
 ```
 
 - `-QuietGPU` detects background apps competing for the Radeon 890M iGPU and automatically switches the Windows power plan to **Turbo** (restoring the previous plan on exit).
+- `-ThinkTemp 0.9` / `-AnswerTemp 0.6` (default ON) sample `<think>...</think>` at 0.9 and the answer after `</think>` at 0.6 for sampled requests (`temperature > 0`); greedy requests are unchanged. Use `-ThinkTemp 0` to disable the split.
 - Override any preset parameter directly with `-Ctx`, `-Kv`, or `-VramReserve` (e.g., `-Preset Server16G -Ctx 327680`).
 - `-Loop` / `-LoopPasses N` (opt-in) runs the model with loop passes (`--loop N --loop-file Qwen4-35B-A3B-Loop.safetensors --loop-coda auto`); MTP speculation and HIP graphs are disabled automatically.
 

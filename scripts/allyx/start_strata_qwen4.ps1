@@ -26,6 +26,7 @@
     .\start_strata_qwen4.ps1 -QuietGPU -Force      # ... close them without asking
     .\start_strata_qwen4.ps1 -NoNgram -Port 8081   # MTP only, other port
     .\start_strata_qwen4.ps1 -AllowChinese         # no Chinese-token ban (STRATA_Q4_BAN_TOKENS unset)
+    .\start_strata_qwen4.ps1 -ThinkTemp 0.9 -AnswerTemp 0.6  # thinking/answer temperature split (-ThinkTemp 0 = off)
     .\start_strata_qwen4.ps1 -Loop -LoopPasses 2   # loop mode (Qwen4-35B-A3B-Loop.safetensors), no MTP/spec, STRATA_Q4_GRAPH=0
   The previous power plan is restored when the server stops (Ctrl+C).
 #>
@@ -46,7 +47,9 @@ param(
   [switch]$Loop,                # loop mode: --loop N --loop-file <Loop.safetensors> --loop-coda auto (no MTP/spec, HIP graphs off)
   [int]$LoopPasses = 2,         # -Loop: number of loop passes
   [int]$GpuBusyPct = 10,        # -QuietGPU: a process using more than this % of a GPU engine counts as heavy
-  [int]$GpuMemMiB = 768         # ... or holding more than this much GPU memory (dedicated + shared)
+  [int]$GpuMemMiB = 768,        # ... or holding more than this much GPU memory (dedicated + shared)
+  [double]$ThinkTemp = 0.9,     # temperature inside <think>...</think> (STRATA_Q4_THINK_TEMP); 0 = disable the split
+  [double]$AnswerTemp = 0.6     # temperature after </think> (STRATA_Q4_ANSWER_TEMP); 0 = use the request temperature
 )
 $ErrorActionPreference = 'Stop'
 
@@ -210,6 +213,11 @@ if (-not $AllowChinese) {
   if (Test-Path $BanZh) { $envs['STRATA_Q4_BAN_TOKENS'] = $BanZh; $banOn = $true }
   else { Write-Host "WARNING: $BanZh not found - Chinese-token ban is OFF" -ForegroundColor Yellow }
 }
+# dynamic thinking/answer temperature split
+if ($ThinkTemp -gt 0) {
+  $envs['STRATA_Q4_THINK_TEMP'] = "$ThinkTemp"
+  if ($AnswerTemp -gt 0) { $envs['STRATA_Q4_ANSWER_TEMP'] = "$AnswerTemp" }
+}
 $cfgObj = [ordered]@{
   exe = $Exe; args = $engArgs; cwd = $Dist; tokenizer = $Tok; model_name = 'Qwen4-35B-A3B-Compact'; env = $envs
 }
@@ -218,6 +226,7 @@ $cfgObj | ConvertTo-Json -Depth 4 | Set-Content -Path $Cfg -Encoding UTF8
 $mode = if ($NoNgram) { 'MTP K=' + $Spec } else { 'MTP K=' + $Spec + ' + n-gram lookahead' }
 if ($Loop) { $mode = "loop ${LoopPasses}p" + $(if ($NoNgram) { '' } else { ' + n-gram lookahead' }) }
 if ($banOn) { $mode += ', zh-ban on' } else { $mode += ', zh-ban off' }
+if ($ThinkTemp -gt 0) { $mode += ", think-temp ${ThinkTemp}/${AnswerTemp}" }
 $packLabel = if ($NoPack -eq '1') { 'no-pack' } else { 'packed-s8' }
 $graphLabel = if ($Loop) { 'no HIP graphs' } else { 'HIP graphs' }
 Write-Host "Starting Qwen4-35B-A3B Compact [Preset: $Preset] ($graphLabel, $mode, ctx $Ctx, kv $Kv, $packLabel, reserve ${VramReserve}MiB)..." -ForegroundColor Cyan
