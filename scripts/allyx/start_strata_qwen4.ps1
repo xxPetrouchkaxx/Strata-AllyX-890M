@@ -25,10 +25,14 @@
     .\start_strata_qwen4.ps1 -QuietGPU             # #1 GPU contention guard: list GPU-heavy apps, offer to close them, switch to the Turbo power plan
     .\start_strata_qwen4.ps1 -QuietGPU -Force      # ... close them without asking
     .\start_strata_qwen4.ps1 -NoNgram -Port 8081   # MTP only, other port
+    .\start_strata_qwen4.ps1 -BindHost 127.0.0.1   # this PC only (default)
+    .\start_strata_qwen4.ps1 -BindHost 100.x.y.z   # your Tailscale IP = tailnet only (0.0.0.0 = all NICs)
     .\start_strata_qwen4.ps1 -AllowChinese         # no Chinese-token ban (STRATA_Q4_BAN_TOKENS unset)
     .\start_strata_qwen4.ps1 -ThinkTemp 0.9 -AnswerTemp 0.6  # thinking/answer temperature split (-ThinkTemp 0 = off)
     .\start_strata_qwen4.ps1 -Loop -LoopPasses 2   # loop mode (Qwen4-35B-A3B-Loop.safetensors), no MTP/spec, STRATA_Q4_GRAPH=0
-  The previous power plan is restored when the server stops (Ctrl+C).
+    .\start_strata_qwen4.ps1 -DisplayOffMin 0      # keep-awake only, leave the AC display timeout alone (default 3 min = burn-in guard)
+  While serving: system never sleeps (SetThreadExecutionState ES_CONTINUOUS|ES_SYSTEM_REQUIRED, standby-timeout-ac 0), display may turn off.
+  The previous power plan and execution state are restored when the server stops (Ctrl+C).
 #>
 [CmdletBinding()]
 param(
@@ -39,6 +43,7 @@ param(
   [switch]$NoNgram,
   [switch]$AllowChinese,        # do not ban the Chinese-only tokens (ban_tokens_zh.txt)
   [int]$Port = 8080,
+  [string]$BindHost = '127.0.0.1',       # listen address (server.py --host): Tailscale IP = tailnet only; 127.0.0.1 = this PC only; 0.0.0.0 = all NICs
   [int]$Ctx = 0,                # 0 = use preset default (262144 / 131072 / 65536 / 65536)
   [ValidateSet('','fp16','int8','q4')]
   [string]$Kv = '',             # empty = use preset default (int8 / int8 / int8 / fp16)
@@ -49,7 +54,8 @@ param(
   [int]$GpuBusyPct = 10,        # -QuietGPU: a process using more than this % of a GPU engine counts as heavy
   [int]$GpuMemMiB = 768,        # ... or holding more than this much GPU memory (dedicated + shared)
   [double]$ThinkTemp = 0.9,     # temperature inside <think>...</think> (STRATA_Q4_THINK_TEMP); 0 = disable the split
-  [double]$AnswerTemp = 0.6     # temperature after </think> (STRATA_Q4_ANSWER_TEMP); 0 = use the request temperature
+  [double]$AnswerTemp = 0.6,    # temperature after </think> (STRATA_Q4_ANSWER_TEMP); 0 = use the request temperature
+  [int]$DisplayOffMin = 3       # burn-in guard: AC display-off timeout in minutes while serving (system never sleeps); 0 = don't change
 )
 $ErrorActionPreference = 'Stop'
 
@@ -74,10 +80,13 @@ $Model  = "$Models\Qwen4-35B-A3B-Compact.strata"
 $Mtp    = "$Models\Qwen4-35B-A3B-MTP.strata"
 $Ple    = 'C:\llm\models\Qwen4-35B-A3B-GGUF\Qwen4-35B-A3B-engram-Q8_0.gguf_file'
 $Tok    = "$Models\converted\tokenizer"
+if (-not (Test-Path $Ple)) { $Ple = "$Models\Qwen4-35B-A3B-PLE-Q8_0.gguf" }  # fallback: PLE table as downloaded from Hugging Face
+if (-not (Test-Path $Tok)) { $Tok = "$Models\tokenizer" }                    # fallback: tokenizer\ folder as downloaded from Hugging Face
 $Py     = "$Strata\terminal\.venv\Scripts\python.exe"
 $Server = "$Strata\terminal\serve\server.py"
 $Cfg    = 'C:\llm\strata_qwen4_cfg.json'
 $BanZh  = "$Models\ban_tokens_zh.txt"
+if (-not (Test-Path $BanZh)) { $BanZh = "$PSScriptRoot\ban_tokens_zh.txt" }  # fallback: copy shipped next to this script
 $LoopFile = "$Models\Qwen4-35B-A3B-Loop.safetensors"
 
 foreach ($f in @($Exe, $Model, $Mtp, $Ple, $Py, $Server)) {
@@ -181,6 +190,15 @@ if ($QuietGPU) {
   Set-TurboPower
 }
 
+# ---------------------------------------------------------------- bind address
+if ($BindHost -notin @('0.0.0.0','::','127.0.0.1','localhost')) {
+  $have = @(Get-NetIPAddress -ErrorAction SilentlyContinue | ForEach-Object { $_.IPAddress })
+  if ($have -notcontains $BindHost) {
+    Write-Host "bind address $BindHost is not on any interface (Tailscale down?); start Tailscale or pass -BindHost 127.0.0.1" -ForegroundColor Red
+    exit 1
+  }
+}
+
 # ---------------------------------------------------------------- port / leftovers
 $busy = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
 if ($busy) {
@@ -230,10 +248,28 @@ if ($ThinkTemp -gt 0) { $mode += ", think-temp ${ThinkTemp}/${AnswerTemp}" }
 $packLabel = if ($NoPack -eq '1') { 'no-pack' } else { 'packed-s8' }
 $graphLabel = if ($Loop) { 'no HIP graphs' } else { 'HIP graphs' }
 Write-Host "Starting Qwen4-35B-A3B Compact [Preset: $Preset] ($graphLabel, $mode, ctx $Ctx, kv $Kv, $packLabel, reserve ${VramReserve}MiB)..." -ForegroundColor Cyan
-Write-Host "API / Web UI: http://127.0.0.1:$Port  (config $Cfg)" -ForegroundColor Green
+$shownHost = if ($BindHost -in @('0.0.0.0','::')) { '127.0.0.1' } else { $BindHost }
+Write-Host "API / Web UI: http://${shownHost}:$Port  (bind $BindHost, config $Cfg)" -ForegroundColor Green
 Set-Location "$Strata\terminal\serve"
+
+# ---------------------------------------------------------------- keep awake, let the display turn off (burn-in guard)
+# ES_CONTINUOUS | ES_SYSTEM_REQUIRED (0x80000001) WITHOUT ES_DISPLAY_REQUIRED: system stays awake, display may still blank.
+# Applied after Set-TurboPower so powercfg /change hits the scheme that is active while serving.
+if (-not ('StrataPower.Native' -as [type])) {
+  Add-Type -Namespace StrataPower -Name Native -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);'
+}
+$esPrev = [StrataPower.Native]::SetThreadExecutionState([uint32]2147483649)  # 0x80000001
+if ($esPrev -eq 0) { Write-Host '  SetThreadExecutionState failed (system may sleep)' -ForegroundColor Yellow }
+else { Write-Host '  keep-awake: ES_CONTINUOUS|ES_SYSTEM_REQUIRED (display can turn off)' -ForegroundColor DarkGray }
+powercfg /change standby-timeout-ac 0 2>$null
+if ($DisplayOffMin -gt 0) {
+  powercfg /change monitor-timeout-ac $DisplayOffMin 2>$null
+  Write-Host "  AC: display off after $DisplayOffMin min, sleep never" -ForegroundColor DarkGray
+} else { Write-Host '  AC: sleep never (display timeout unchanged)' -ForegroundColor DarkGray }
+
 try {
-  & $Py $Server --engine strata --config $Cfg --port $Port
+  & $Py $Server --engine strata --config $Cfg --host $BindHost --port $Port
 } finally {
+  [void][StrataPower.Native]::SetThreadExecutionState([uint32]2147483648)  # 0x80000000 = ES_CONTINUOUS only (clear)
   if ($prevScheme) { powercfg /setactive $prevScheme 2>$null; Write-Host "power plan restored ($prevScheme)" -ForegroundColor DarkGray }
 }

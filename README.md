@@ -39,9 +39,9 @@ Forked from [Niko1221/Strata](https://github.com/Niko1221/Strata) under the orig
 
 ---
 
-## 9 Custom Optimizations Over Stock `strata-q4-lite`
+## 10 Custom Optimizations Over Stock `strata-q4-lite`
 
-All 9 commits are verified 100% lossless on greedy (`temp=0.0`) outputs (#9 only changes sampled requests, `temperature > 0`; greedy output is untouched):
+All engine commits (#1–#8) are verified 100% lossless on greedy (`temp=0.0`) outputs (#9 only changes sampled requests, `temperature > 0`; #10 is server-side telemetry only; greedy output is untouched):
 
 | # | Commit | Env / Flag | Optimization | Measured Impact |
 | :--- | :--- | :--- | :--- | :--- |
@@ -54,10 +54,55 @@ All 9 commits are verified 100% lossless on greedy (`temp=0.0`) outputs (#9 only
 | 7 | `14bafa1` | `STRATA_Q4_NGRAM_HASH=1` + `STRATA_Q4_NGRAM_BUCKET=1` | O(1) incremental hash-indexed N-gram lookup + bucketed N-gram windows `{4, 5, 7, 11, 15}` | 256K lookup miss **`387 µs → 0.02 µs`**, decode **+3.8% to +4.3%** on 2K / code / 8K (code-edit up to **`49.4 tok/s`**), 100% `IDENTICAL` |
 | 8 | `464a0de` | `STRATA_Q4_NGRAM_CHAIN=1` (`TRUST=3`; disable with `=0`) | MTP → N-gram hybrid chained drafts | Higher tokens/round on all 3 workloads, **+0.6–1.0%** on 2K / 8K |
 | 9 | `fd88e1c` | `STRATA_Q4_THINK_TEMP=0.9` + `STRATA_Q4_ANSWER_TEMP=0.6` (launcher `-ThinkTemp` / `-AnswerTemp`; `-ThinkTemp 0` disables) | Dynamic Thinking/Answer Temperature Split (inspired by `@raspy135`): switches temperature at `</think>`, even mid-verify-window in speculative decoding; zero speed/VRAM overhead | Total reasoning tokens **`5,793 → 4,470` (-22.8%)** across 4 thinking problems (**`4/4` pass**), with MTP K=2 + N-gram + HIP graphs still active |
+| 10 | `85fce81` | Automatic (HIP engine on Windows; `/v1/telemetry`) | Windows AMD iGPU live telemetry in the Strata Web UI dashboard (Monitor): **GPU load**, **VRAM**, **GPU temp** and **Power** via AMD ADL2, with Windows PDH (GPU Engine utilization / GPU Adapter Memory) and thermal-zone fallbacks for any field ADL2 leaves empty; the Monitor picks the ADL2 reader from the engine's `BUILD.json` backend | Live Radeon 890M readings instead of empty NVML fields; no PowerShell/subprocess polling, no effect on decode speed |
 
 ---
 
-## Built-in VRAM/RAM Presets & Quick Start
+## Quick Setup & GUI Launcher
+
+### Step 1 — Model files & folder layout
+
+Download the model files from Hugging Face: **[strata-engine/Qwen4-35B-A3B-Strata](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)** and place them like this (paths used by `scripts/allyx/start_strata_qwen4.ps1`; edit `$Models` / `$Ple` at the top of the script to use other folders):
+
+```text
+C:\src\Strata\                                  <- this repository (engine build in dist\strata-windows-x64-hip\, venv in terminal\.venv\)
+C:\llm\models\Qwen4-35B-A3B-Strata\
+    Qwen4-35B-A3B-Compact.strata                (10.70 GiB, required)
+    Qwen4-35B-A3B-MTP.strata                    (357.8 MiB, required: MTP speculative decoding)
+    tokenizer\                                  (required; converted\tokenizer\ is used first if present)
+    Qwen4-35B-A3B-Loop.safetensors              (140.5 MiB, optional: only for -Loop)
+    ban_tokens_zh.txt                           (optional; falls back to scripts\allyx\ban_tokens_zh.txt)
+C:\llm\models\Qwen4-35B-A3B-GGUF\
+    Qwen4-35B-A3B-engram-Q8_0.gguf_file         (20.26 GiB Q8_0 PLE/engram table, read from SSD)
+```
+
+If `Qwen4-35B-A3B-engram-Q8_0.gguf_file` is not there, the script uses `Qwen4-35B-A3B-PLE-Q8_0.gguf` (the Hugging Face file name) from `C:\llm\models\Qwen4-35B-A3B-Strata\` instead.
+
+### Step 2 — One-command Desktop GUI Launcher
+
+```powershell
+cd C:\src\Strata
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\allyx\install_desktop_shortcut.ps1
+# remote access over Tailscale instead of this PC only:
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\allyx\install_desktop_shortcut.ps1 -BindHost <your-tailscale-ip>
+```
+
+This creates **`Qwen4 Launcher`** on your Desktop. Double-click it to open a touch-friendly WPF GUI (`scripts/allyx/Qwen4_Launcher.ps1`, no console window):
+
+- **4 preset buttons**: `Server16G` (256K int8, default) / `Hybrid14G` (128K int8) / `Compact12G` (64K int8) / `Fast64K` (64K fp16, fastest)
+- **Option toggles**: QuietGPU (`-QuietGPU -Force`), thinking/answer temperature split 0.9 → 0.6, Chinese-token ban, display-off after 3 min (`-DisplayOffMin 3` burn-in protection; the system itself never sleeps while serving), Loop mode (`-Loop`)
+- **Live status**: RUNNING / STOPPED badge, server & engine PIDs, APU temperature (refreshed every 2 s)
+- **STOP** button (unloads the model and stops the server), **Open Web UI** and **Open log** buttons (log: `%TEMP%\strata_qwen4_launcher.log`)
+
+By default the server listens on `127.0.0.1` (this PC only). For remote access, pass `-BindHost <your-tailscale-ip>` (tailnet only) or `-BindHost 0.0.0.0` (all network interfaces) to the installer, the launcher, or `start_strata_qwen4.ps1`.
+
+### Step 3 — Open the browser dashboard
+
+Open **http://127.0.0.1:8080/** (or `http://<your-tailscale-ip>:8080/` when using `-BindHost`) to chat and monitor live **Radeon 890M GPU load / VRAM / GPU temp / power** in the Strata Web UI dashboard (commit #10). The OpenAI-compatible API is served on the same port.
+
+---
+
+## Built-in VRAM/RAM Presets & Command-Line Launch
 
 `scripts/allyx/start_strata_qwen4.ps1` includes 4 ready-to-use presets tailored to BIOS VRAM/RAM splits on 24GB handheld APUs:
 

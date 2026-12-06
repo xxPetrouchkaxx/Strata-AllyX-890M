@@ -35,7 +35,7 @@
 
 ---
 
-## 標準 `strata-q4-lite` からの 9 つの最適化（すべて greedy 出力で完全ロスレス検証済、#9 はサンプリング時のみ作用）
+## 標準 `strata-q4-lite` からの 10 の改良（エンジン最適化はすべて greedy 出力で完全ロスレス検証済、#9 はサンプリング時のみ作用、#10 はサーバー側テレメトリ）
 
 | # | コミット | 環境変数 / 設定 | 内容 | 効果（実測） |
 | :--- | :--- | :--- | :--- | :--- |
@@ -48,12 +48,57 @@
 | 7 | `14bafa1` | `STRATA_Q4_NGRAM_HASH=1` + `STRATA_Q4_NGRAM_BUCKET=1` | N-gram 検索を O(1) インクリメンタルハッシュ索引化 + バケット窓 `{4, 5, 7, 11, 15}` | 256K 検索ミス **`387 µs → 0.02 µs`**、2K / コード / 8K で Decode **+3.8〜+4.3%**（コード編集 最大 **`49.4 tok/s`**）、100% `IDENTICAL` |
 | 8 | `464a0de` | `STRATA_Q4_NGRAM_CHAIN=1`（`TRUST=3`、`=0` で無効化） | MTP → N-gram ハイブリッド連結ドラフト | 3 種すべてのワークロードで 1 ラウンドあたりの採択トークン数が増加、2K / 8K で **+0.6〜1.0%** |
 | 9 | `fd88e1c` | `STRATA_Q4_THINK_TEMP=0.9` + `STRATA_Q4_ANSWER_TEMP=0.6`（起動スクリプトの `-ThinkTemp` / `-AnswerTemp`、`-ThinkTemp 0` で無効化） | 思考／回答の動的温度切り替え（`@raspy135` 氏のアイデアに着想）: `</think>` の時点で温度を切り替え（投機デコードの verify ウィンドウ途中でも対応）、速度・VRAM のオーバーヘッドなし | 思考問題 4 問の合計推論トークン **`5,793 → 4,470`（-22.8%）**、**`4/4` 正解**、MTP K=2 + N-gram + HIP グラフは有効のまま |
+| 10 | `85fce81` | 自動（Windows の HIP エンジン、`/v1/telemetry`） | Strata Web UI ダッシュボード（Monitor）に Windows AMD iGPU のライブテレメトリを表示: **GPU 負荷**・**VRAM**・**GPU 温度**・**消費電力** を AMD ADL2 で取得し、ADL2 が返さない項目は Windows PDH（GPU Engine 使用率 / GPU Adapter Memory）とサーマルゾーンで補完。エンジンの `BUILD.json` の backend から ADL2 リーダーを自動選択 | NVML の空欄だった Radeon 890M の実測値をリアルタイム表示。PowerShell／サブプロセスによるポーリングなし、Decode 速度への影響なし |
 
 ※ すべての最適化で 2K / LRU / コード編集プロンプトの greedy 出力（`temp=0.0`）が **64/64 トークン完全一致（IDENTICAL）** することを確認済みです。
 
 ---
 
-## 4 種類の VRAM/RAM プリセットと起動方法
+## かんたんセットアップ & GUI ランチャー
+
+### 手順 1 — モデルファイルとフォルダ構成
+
+Hugging Face **[strata-engine/Qwen4-35B-A3B-Strata](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata)** からモデルをダウンロードし、次のように配置します（`scripts/allyx/start_strata_qwen4.ps1` が参照するパス。別の場所を使う場合はスクリプト冒頭の `$Models` / `$Ple` を編集）。
+
+```text
+C:\src\Strata\                                  <- このリポジトリ（エンジンは dist\strata-windows-x64-hip\、venv は terminal\.venv\）
+C:\llm\models\Qwen4-35B-A3B-Strata\
+    Qwen4-35B-A3B-Compact.strata                （10.70 GiB・必須）
+    Qwen4-35B-A3B-MTP.strata                    （357.8 MiB・必須: MTP 投機デコード）
+    tokenizer\                                  （必須。converted\tokenizer\ があればそちらを優先）
+    Qwen4-35B-A3B-Loop.safetensors              （140.5 MiB・任意: -Loop 使用時のみ）
+    ban_tokens_zh.txt                           （任意。無ければ scripts\allyx\ban_tokens_zh.txt を使用）
+C:\llm\models\Qwen4-35B-A3B-GGUF\
+    Qwen4-35B-A3B-engram-Q8_0.gguf_file         （20.26 GiB の Q8_0 PLE/engram テーブル・SSD から読込）
+```
+
+`Qwen4-35B-A3B-engram-Q8_0.gguf_file` が無い場合は、`C:\llm\models\Qwen4-35B-A3B-Strata\` に置いた `Qwen4-35B-A3B-PLE-Q8_0.gguf`（Hugging Face 上のファイル名）を自動的に使います。
+
+### 手順 2 — コマンド 1 つでデスクトップ GUI ランチャーを作成
+
+```powershell
+cd C:\src\Strata
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\allyx\install_desktop_shortcut.ps1
+# この PC だけでなく Tailscale 経由でリモート接続する場合:
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\allyx\install_desktop_shortcut.ps1 -BindHost <あなたの Tailscale IP>
+```
+
+デスクトップに **`Qwen4 Launcher`** ができます。ダブルクリックすると、タッチ操作向けの WPF GUI（`scripts/allyx/Qwen4_Launcher.ps1`、コンソール窓なし）が開きます。
+
+- **4 つのプリセットボタン**: `Server16G`（256K int8・既定）/ `Hybrid14G`（128K int8）/ `Compact12G`（64K int8）/ `Fast64K`（64K fp16・最速）
+- **オプション切替**: QuietGPU（`-QuietGPU -Force`）、思考／回答の温度切替 0.9 → 0.6、簡体字 BAN、3 分で画面オフ（`-DisplayOffMin 3` の焼き付き防止。サーバー稼働中はシステム自体はスリープしません）、Loop モード（`-Loop`）
+- **ライブ状態表示**: 稼働中／停止中バッジ、サーバー・エンジンの PID、APU 温度（2 秒ごとに更新）
+- **停止（STOP）** ボタン（モデルをアンロードしてサーバーを停止）、**Web UI を開く**・**ログを開く** ボタン（ログ: `%TEMP%\strata_qwen4_launcher.log`）
+
+既定ではサーバーは `127.0.0.1`（この PC のみ）で待ち受けます。リモートから使う場合は、インストーラ・ランチャー・`start_strata_qwen4.ps1` のいずれかに `-BindHost <あなたの Tailscale IP>`（tailnet 内のみ）または `-BindHost 0.0.0.0`（全ネットワーク）を指定してください。
+
+### 手順 3 — ブラウザでダッシュボードを開く
+
+**http://127.0.0.1:8080/**（`-BindHost` 指定時は `http://<あなたの Tailscale IP>:8080/`）を開くと、Strata Web UI でチャットしながら **Radeon 890M の GPU 負荷 / VRAM / GPU 温度 / 消費電力** をリアルタイムで確認できます（改良 #10）。OpenAI 互換 API も同じポートで提供されます。
+
+---
+
+## 4 種類の VRAM/RAM プリセットとコマンドライン起動
 
 `scripts/allyx/start_strata_qwen4.ps1` に、BIOS の VRAM 割り当て設定（16GB/8GB・14GB/10GB・12GB/12GB）や 12GB GPU に合わせた 4 つのプリセットを用意しています。
 
