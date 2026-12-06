@@ -462,6 +462,8 @@ int main(int argc, char** argv) {
             if (!same) std::printf(" (first difference at token %zu: plain %d, spec %d)", first_diff, first_diff < out.size() ? out[first_diff] : -1, first_diff < sout.size() ? sout[first_diff] : -1);
             if (st.ngram_rounds) std::printf("\n  n-gram rounds %ld: drafts %ld/%ld accepted (%.3f); all drafts %ld/%ld", st.ngram_rounds, st.ngram_accepted, st.ngram_offered,
                                              st.ngram_offered ? double(st.ngram_accepted) / st.ngram_offered : 0.0, st.drafts_accepted, st.drafts_offered);
+            if (st.ngram_chained) std::printf("\n  chained (MTP->n-gram) rounds %ld: drafts %ld/%ld accepted (%.3f)", st.ngram_chained, st.chained_accepted, st.chained_offered,
+                                              st.chained_offered ? double(st.chained_accepted) / st.chained_offered : 0.0);
             std::printf("\n  acceptance per step (MTP rounds):");
             for (int j = 0; j < o.spec; ++j) std::printf(" step%d %.3f (%ld/%ld)", j + 1, st.tried[j] ? double(st.accepted[j]) / st.tried[j] : 0.0, st.accepted[j], st.tried[j]);
             std::printf("\n");

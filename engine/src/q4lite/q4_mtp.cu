@@ -794,6 +794,8 @@ void SpecDecoder::configure_ngram_from_env() {
     ngram_hash = env_int("STRATA_Q4_NGRAM_HASH", ngram_hash ? 1 : 0) != 0;
     ngram_check = env_int("STRATA_Q4_NGRAM_CHECK", ngram_check ? 1 : 0) != 0;
     ngram_bucket = env_int("STRATA_Q4_NGRAM_BUCKET", ngram_bucket ? 1 : 0) != 0;
+    ngram_chain = env_int("STRATA_Q4_NGRAM_CHAIN", ngram_chain ? 1 : 0) != 0;
+    ngram_chain_trust = std::max(1, env_int("STRATA_Q4_NGRAM_CHAIN_TRUST", ngram_chain_trust));
     if (const char* b = std::getenv("STRATA_Q4_NGRAM_BUCKETS"); b && b[0]) {   // e.g. "5,9,15"
         std::vector<int> v;
         for (const char* p = b; *p;) {
@@ -940,6 +942,42 @@ int NgramIndex::lookup(const std::vector<int>& seq, int max_draft, int* out, int
     return 0;
 }
 
+int NgramIndex::lookup_ext(const std::vector<int>& seq, const int* ext, int m, int max_draft, int* out, int* match_n) const {
+    const int L = static_cast<int>(seq.size()), LV = L + m;
+    *match_n = 0;
+    if (max_draft <= 0 || tab_.empty() || m < 0) return 0;
+    constexpr int kTail = 64;
+    int tail[kTail];   // the last nt tokens of the virtual history seq + ext[0..m-1]
+    const int nt = std::min({LV, max_n_, kTail});
+    for (int i = 0; i < nt; ++i) {
+        const int v = LV - nt + i;
+        tail[i] = v < L ? seq[v] : ext[v - L];
+    }
+    for (int n = nt; n >= min_n_; --n) {
+        const Table& T = tab_[n - min_n_];
+        if (T.key.empty()) continue;
+        const int* suf = tail + (nt - n);
+        const size_t i = find(T, hash(suf, n));
+        if (T.key[i] == 0) continue;
+        int best = 0, best_at = -1;
+        // most recent first; occurrences with a short continuation lie within the last max_draft positions, so the walk is O(max_draft) like lookup()
+        for (int st = T.last[i]; st >= 0; st = T.prev[st]) {
+            bool eq = true;
+            for (int k = 0; k < n && eq; ++k) eq = seq[st + k] == suf[k];   // hash collisions
+            if (!eq) continue;
+            const int avail = std::min(max_draft, L - (st + n));
+            if (avail > best) { best = avail; best_at = st + n; }
+            if (best >= max_draft) break;
+        }
+        if (best > 0) {
+            for (int k = 0; k < best; ++k) out[k] = seq[best_at + k];
+            *match_n = n;
+            return best;
+        }
+    }
+    return 0;
+}
+
 int SpecDecoder::ngram_lookup(const std::vector<int>& seq, int min_n, int max_n, int max_draft, int* out, int* match_n) {
     const int L = static_cast<int>(seq.size());
     *match_n = 0;
@@ -995,7 +1033,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
         const auto t0 = clk::now();
         // ---- the drafts of this round: the n-gram continuation when the recent tokens occurred before (and it is worth a longer window), else the MTP chain
         int nd = K;
-        bool use_ng = false;
+        bool use_ng = false, chained = false;
         if (ngram_draft > 0) {
             int room = std::min({ng_cap_, limit - made - 1, eng_.opt.max_ctx - eng_.pos() - 1, 15});
             int mn = 0, cnt = 0;
@@ -1015,6 +1053,24 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 // agreeing with the MTP's first draft: worth it when it drafts further than MTP; disagreeing: only a long match overrides the MTP
                 use_ng = agree ? cnt > K : (mn >= trust_n && cnt >= 2);
                 if (use_ng) nd = (ngram_bucket && cnt > K) ? snap_draft(cnt) : cnt;
+            }
+            // MTP -> n-gram chaining: the n-gram continuation of the virtual history seq + dr[0..m-1] (the index is not changed), the longest chained draft wins
+            if (!use_ng && ngram_chain && use_idx && room > K) {
+                int best_tot = 0, cx[16];
+                for (int m = K; m >= 1; --m) {
+                    const int rx = room - m;
+                    if (rx < 2) continue;
+                    int cmn = 0;
+                    const int c = ng_idx_.lookup_ext(seq, dr_, m, rx, cx, &cmn);
+                    if (c < 2 || cmn < ngram_chain_trust || m + c <= best_tot) continue;
+                    best_tot = m + c;
+                    for (int j = 0; j < m; ++j) ng[j] = dr_[j];
+                    for (int j = 0; j < c; ++j) ng[m + j] = cx[j];
+                }
+                if (best_tot > K) {
+                    const int cnd = ngram_bucket ? snap_draft(best_tot) : best_tot;
+                    if (cnd > K && eng_.window_ok(cnd + 1)) { use_ng = chained = true; nd = cnd; }
+                }
             }
         }
         const int N = nd + 1;
@@ -1059,13 +1115,14 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             st->drafts_offered += nd;
             st->drafts_accepted += acc;
             if (use_ng) { ++st->ngram_rounds; st->ngram_offered += nd; st->ngram_accepted += acc; }
+            if (chained) { ++st->ngram_chained; st->chained_offered += nd; st->chained_accepted += acc; }
             else {
                 for (int j = 0; j <= std::min(acc, K - 1); ++j) st->tried[j]++;
                 for (int j = 0; j < acc; ++j) st->accepted[j]++;
             }
         }
         if (use_ng && adapt) ng_cap_ = acc == nd ? std::min(ngram_draft, ng_cap_ + 2) : std::min(ngram_draft, std::max(K + 1, acc + 2));
-        if (ng_log) std::fprintf(stderr, "ngram: %s nd=%d keep=%d cap=%d ms=%.2f mtp_gpu_ms=%.2f\n", use_ng ? "NG " : "MTP", nd, keep, ng_cap_, std::chrono::duration<double, std::milli>(clk::now() - t0).count(), mtp_round_ms);
+        if (ng_log) std::fprintf(stderr, "ngram: %s nd=%d keep=%d cap=%d ms=%.2f mtp_gpu_ms=%.2f\n", chained ? "CH " : use_ng ? "NG " : "MTP", nd, keep, ng_cap_, std::chrono::duration<double, std::milli>(clk::now() - t0).count(), mtp_round_ms);
         eng_.spec_finish(keep);
         mtp_pos_ = eng_.pos();
         for (int j = 0; j < K; ++j) dr_[j] = rep[5 + j];
