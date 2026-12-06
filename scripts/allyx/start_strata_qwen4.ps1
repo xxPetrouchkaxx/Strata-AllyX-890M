@@ -194,7 +194,7 @@ $envs = [ordered]@{
   PATH                  = "$Dist\rocm\bin;$env:PATH"
 }
 # #3 n-gram lookahead: via env (server.py drops engine flags it does not know, e.g. --ngram-spec; the CLI takes --ngram-spec)
-if (-not $NoNgram) { $envs['STRATA_Q4_NGRAM'] = '1' } else { $envs['STRATA_Q4_NGRAM'] = '0' }
+if (-not $NoNgram) { $envs['STRATA_Q4_NGRAM'] = '1'; $envs['STRATA_Q4_NGRAM_HASH'] = '1'; $envs['STRATA_Q4_NGRAM_BUCKET'] = '1'; $envs['STRATA_Q4_NGRAM_ADAPT'] = '0'; $envs['STRATA_Q4_NGRAM_DRAFT'] = '7'; $envs['STRATA_Q4_NGRAM_CHAIN'] = '0' } else { $envs['STRATA_Q4_NGRAM'] = '0' }
 # Japanese-safe Chinese-token suppression (on by default; -AllowChinese = off)
 $banOn = $false
 if (-not $AllowChinese) {

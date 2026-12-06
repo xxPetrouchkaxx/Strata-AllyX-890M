@@ -11,7 +11,7 @@ Windows 11 / AMD HIP (`gfx1150`, RDNA 3.5) optimizations for running **Qwen4-35B
 Forked from [Niko1221/Strata](https://github.com/Niko1221/Strata) under the original **MIT License**.
 
 - **2K Prefill + MTP**: **`426.2 tok/s`** (`4.69 s` — **5.9×** faster than `llama.cpp` Vulkan, **2.7×** faster than stock `strata-q4-lite`)
-- **Code-Edit Decode**: **`49.4 tok/s`** (up from `45.8 tok/s`) via lossless N-gram + MTP K=2 hybrid speculation with O(1) hash-indexed N-gram lookup, bucketed windows and MTP → N-gram chained drafts
+- **Code-Edit Decode**: **`50.1 tok/s`** (peak **`50.25 tok/s`**; 3 consecutive runs >50 tok/s: `50.25 / 50.14 / 50.03 tok/s`, 100% `IDENTICAL` greedy; up from `45.8 tok/s`) via lossless N-gram + MTP K=2 hybrid speculation with O(1) hash-indexed N-gram lookup, bucketed windows and fixed-cap N-gram tuning (`STRATA_Q4_NGRAM_ADAPT=0`, `STRATA_Q4_NGRAM_DRAFT=7`, `STRATA_Q4_NGRAM_CHAIN=0`) baked into `start_strata_qwen4.ps1`
 - **Long Context**: **`256K` daily preset / up to `320K` verified** (`--kv int8`, all 10,240 experts resident in VRAM; **`340.8 tok/s`** prefill at 28K tokens with **4/4 = 100%** Needle-in-a-Haystack retrieval)
 - **Zero-Regression Verification**: Identical greedy output (`64/64` tokens `IDENTICAL`) across 2K / LRU / code-edit benchmarks, and matching pass/fail across 6 domains vs stock 64K `fp16` (**1.96×** faster 8K prefill)
 - **Optional Language-Safe GPU Logit Mask**: Zero-overhead (`~0.1%`) GPU token ban (`STRATA_Q4_BAN_TOKENS`) eliminating non-JIS simplified Chinese character leaks in Japanese outputs (`3 → 0` chars; disable with `-AllowChinese`)

@@ -7,7 +7,7 @@
 **ROG Xbox Ally X（Ryzen AI Z2 Extreme / Radeon 890M `gfx1150` / 24GB LPDDR5X-8000）** 上で、35B MoE + 20B PLE + 2B MTP 構成の **Qwen4-35B-A3B** を実用的な速度と長文コンテクストで動かすための AMD HIP 最適化フォークです。
 
 - **2K Prefill + MTP**: **`426.2 tok/s`**（`4.69 s` — `llama.cpp` Vulkan 比 **5.9×**、初期 `strata-q4-lite` 比 **2.7×**）
-- **コード編集 Decode**: **`49.4 tok/s`**（従来 `45.8 tok/s` — N-gram + MTP K=2 ハイブリッド投機に O(1) ハッシュ索引・バケット窓・MTP→N-gram 連結ドラフトを追加、完全ロスレス）
+- **コード編集 Decode**: **`50.1 tok/s`**（ピーク **`50.25 tok/s`**、3 回連続 50 tok/s 超: `50.25 / 50.14 / 50.03 tok/s`、greedy 100% `IDENTICAL`。従来 `45.8 tok/s` — N-gram + MTP K=2 ハイブリッド投機に O(1) ハッシュ索引・バケット窓を追加し、固定上限 N-gram チューニング（`STRATA_Q4_NGRAM_ADAPT=0`、`STRATA_Q4_NGRAM_DRAFT=7`、`STRATA_Q4_NGRAM_CHAIN=0`）を `start_strata_qwen4.ps1` に組み込み、完全ロスレス）
 - **長文コンテクスト**: **`256K` 常用プリセット / 最大 `320K` 起動検証済**（`--kv int8`・全 10,240 エキスパート VRAM 常駐、28K 入力でも `340.8 tok/s`・Needle 正答率 **4/4 = 100%**）
 - **日本語品質**: GPU ロジットマスク（22,248 トークン）で非 JIS 簡体字混入を **0 文字** に抑制（速度低下約 `0.1%`）
 - **精度劣化ゼロ**: 標準 64K `fp16`（最適化 OFF）との 6 分野比較で推論精度一致（**5/6 vs 5/6**、8K Prefill **1.96× 高速化**）
