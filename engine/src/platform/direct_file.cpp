@@ -170,7 +170,7 @@ std::wstring wide_path_in(const std::string& path, UINT cp) {
 }
 }  // namespace
 
-bool DirectFile::open(const std::string& path, std::string& err) {
+bool DirectFile::open(const std::string& path, std::string& err, bool os_cache) {
     close();
     // #8132: a path that came in through argv is in the system's ANSI code page (the Control starts the engine with a wide command line, Windows hands main() the narrow form, and the trunk
     // and the other files are opened with the narrow API in that same code page), so a Chinese or other non-ASCII folder name is not UTF-8 and "D:\<mojibake>\..." was not found (error 3).
@@ -181,13 +181,14 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     if (as_acp == as_utf8) as_acp.clear();
     // NO_BUFFERING: the cache manager never holds these pages, so the table cannot grow into RAM.
     // RANDOM_ACCESS: no read-ahead. OVERLAPPED: many reads in flight, completed through the port below.
+    // os_cache: the same overlapped, aligned requests through the cache manager (see the header).
     DWORD first_error = ERROR_PATH_NOT_FOUND;
     bool tried = false;
     const std::wstring* const candidates[2] = {&as_utf8, &as_acp};
     for (const std::wstring* wp : candidates) {
         if (wp->empty()) continue;
         impl_->file = CreateFileW(wp->c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                  FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+                                  (os_cache ? 0 : FILE_FLAG_NO_BUFFERING) | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
         if (impl_->file != INVALID_HANDLE_VALUE) break;
         if (!tried) first_error = GetLastError();
         tried = true;
@@ -342,13 +343,13 @@ struct DirectFile::Impl {
 DirectFile::DirectFile() : impl_(new Impl) {}
 DirectFile::~DirectFile() { close(); delete impl_; }
 
-bool DirectFile::open(const std::string& path, std::string& err) {
+bool DirectFile::open(const std::string& path, std::string& err, bool os_cache) {
     close();
 #if defined(__APPLE__)   // macOS has no O_DIRECT: F_NOCACHE keeps the reads out of the unified buffer cache
     impl_->fd = ::open(path.c_str(), O_RDONLY);
-    if (impl_->fd >= 0 && fcntl(impl_->fd, F_NOCACHE, 1) != 0) { ::close(impl_->fd); impl_->fd = -1; }
+    if (impl_->fd >= 0 && !os_cache && fcntl(impl_->fd, F_NOCACHE, 1) != 0) { ::close(impl_->fd); impl_->fd = -1; }
 #else
-    impl_->fd = ::open(path.c_str(), O_RDONLY | O_DIRECT);
+    impl_->fd = ::open(path.c_str(), os_cache ? O_RDONLY : (O_RDONLY | O_DIRECT));
 #endif
     if (impl_->fd < 0) { err = "DirectFile: cannot open " + path; return false; }
     struct stat st;
