@@ -8,7 +8,9 @@ PY = STRATA / r"terminal\.venv\Scripts\python.exe"
 SERVER = STRATA / r"terminal\serve\server.py"
 MODELS = Path(r"C:\llm\models\Qwen4-35B-A3B-Strata")
 MODEL = MODELS / "Qwen4-35B-A3B-Compact.strata"
-MTP = MODELS / "Qwen4-35B-A3B-MTP.strata"
+MTP = MODELS / "Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata"  # updated MTP head (Qwen4 commit e45bb95 / Strata 0.2.29)
+if not MTP.exists():
+    MTP = MODELS / "Qwen4-35B-A3B-MTP.strata"  # fallback: original MTP head
 PLE = Path(r"C:\llm\models\Qwen4-35B-A3B-GGUF\Qwen4-35B-A3B-engram-Q8_0.gguf_file")
 TOK = MODELS / "converted" / "tokenizer"
 BAN = MODELS / "ban_tokens_zh.txt"

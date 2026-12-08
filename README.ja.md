@@ -8,7 +8,7 @@
 
 - **2K Prefill + MTP**: **`426.2 tok/s`**（`4.69 s` — `llama.cpp` Vulkan 比 **5.9×**、初期 `strata-q4-lite` 比 **2.7×**）
 - **コード編集 Decode**: **`50.1 tok/s`**（ピーク **`50.25 tok/s`**、3 回連続 50 tok/s 超: `50.25 / 50.14 / 50.03 tok/s`、greedy 100% `IDENTICAL`。従来 `45.8 tok/s` — N-gram + MTP K=2 ハイブリッド投機に O(1) ハッシュ索引・バケット窓を追加し、固定上限 N-gram チューニング（`STRATA_Q4_NGRAM_ADAPT=0`、`STRATA_Q4_NGRAM_DRAFT=7`、`STRATA_Q4_NGRAM_CHAIN=0`）を `start_strata_qwen4.ps1` に組み込み、完全ロスレス）
-- **長文コンテクスト**: **`256K` 常用プリセット / 最大 `320K` 起動検証済**（`--kv int8`・全 10,240 エキスパート VRAM 常駐、28K 入力でも `340.8 tok/s`・Needle 正答率 **4/4 = 100%**）
+- **長文コンテクスト**: **`256K` 常用プリセット / 最大 `320K` 起動検証済**（`--kv int8`・全 10,240 エキスパート VRAM 常駐、28K 入力でも Prefill `342 tok/s` / Decode `25.0 tok/s`（新 MTP）・Needle 正答率 **4/4 = 100%**）
 - **日本語品質**: GPU ロジットマスク（22,248 トークン）で非 JIS 簡体字混入を **0 文字** に抑制（速度低下約 `0.1%`）
 - **精度劣化ゼロ**: 標準 64K `fp16`（最適化 OFF）との 6 分野比較で推論精度一致（**5/6 vs 5/6**、8K Prefill **1.96× 高速化**）
 
@@ -64,7 +64,8 @@ Hugging Face **[strata-engine/Qwen4-35B-A3B-Strata](https://huggingface.co/strat
 C:\src\Strata\                                  <- このリポジトリ（エンジンは dist\strata-windows-x64-hip\、venv は terminal\.venv\）
 C:\llm\models\Qwen4-35B-A3B-Strata\
     Qwen4-35B-A3B-Compact.strata                （10.70 GiB・必須）
-    Qwen4-35B-A3B-MTP.strata                    （357.8 MiB・必須: MTP 投機デコード）
+    Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata   （必須: Qwen4 コミット e45bb95 / Strata 0.2.29 の新 MTP ヘッド）
+    Qwen4-35B-A3B-MTP.strata                    （357.8 MiB・フォールバック: 上のファイルが無い場合のみ使用する旧 MTP）
     tokenizer\                                  （必須。converted\tokenizer\ があればそちらを優先）
     Qwen4-35B-A3B-Loop.safetensors              （140.5 MiB・任意: -Loop 使用時のみ）
     ban_tokens_zh.txt                           （任意。無ければ scripts\allyx\ban_tokens_zh.txt を使用）
@@ -86,7 +87,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\allyx\install_desk
 デスクトップに **`Qwen4 Launcher`** ができます。ダブルクリックすると、タッチ操作向けの WPF GUI（`scripts/allyx/Qwen4_Launcher.ps1`、コンソール窓なし）が開きます。
 
 - **4 つのプリセットボタン**: `Server16G`（256K int8・既定）/ `Hybrid14G`（128K int8）/ `Compact12G`（64K int8）/ `Fast64K`（64K fp16・最速）
-- **オプション切替**: QuietGPU（`-QuietGPU -Force`）、思考／回答の温度切替 0.9 → 0.6、簡体字 BAN、3 分で画面オフ（`-DisplayOffMin 3` の焼き付き防止。サーバー稼働中はシステム自体はスリープしません）、Loop モード（`-Loop`）
+- **オプション切替**: QuietGPU（`-QuietGPU -Force`）、思考／回答の温度切替 0.9 → 0.6、簡体字 BAN、3 分で画面オフ（`-DisplayOffMin 3`、**既定はオフ**: 画面が消えると Windows が Ally X の APU を約 15W に制限するため。サーバー稼働中はシステム自体はスリープしません）、Loop モード（`-Loop`）
 - **ライブ状態表示**: 稼働中／停止中バッジ、サーバー・エンジンの PID、APU 温度（2 秒ごとに更新）
 - **停止（STOP）** ボタン（モデルをアンロードしてサーバーを停止）、**Web UI を開く**・**ログを開く** ボタン（ログ: `%TEMP%\strata_qwen4_launcher.log`）
 
@@ -132,6 +133,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\allyx\install_desk
 - `-QuietGPU` を付けると、iGPU とメモリを取り合う常駐アプリを検出し、Windows 電源プランを自動的に **Turbo** へ切り替えます（終了時に元のプランへ復元）。
 - 簡体字抑制をオフにしたい場合は `-AllowChinese` を指定してください。
 - `-ThinkTemp 0.9` / `-AnswerTemp 0.6`（既定で有効）は、サンプリング時（`temperature > 0`）に `<think>...</think>` 内を温度 0.9、`</think>` 以降の回答を温度 0.6 で生成します。greedy リクエストは変化しません。`-ThinkTemp 0` で無効化できます。
+- `-DisplayOffMin` の既定値は **`0`** になりました。AC の画面オフを「なし」（`powercfg /change monitor-timeout-ac 0`）にし、`SetThreadExecutionState(0x80000003)`（`ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED`）で画面を点けたままにします。Ally X では画面がオフになった時点で Windows が APU を **約 15W の TDP 上限**に落とし、Decode が大きく低下するためです（画面オン中は Turbo の電力枠を維持）。焼き付き対策として `WmiMonitorBrightnessMethods` で輝度を **5%** に下げ（非対応環境では何もしません）、終了時に元へ戻します。`-DisplayOffMin N`（`N > 0`）で従来の画面オフ動作に戻せます。
+- MTP ヘッドは `Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata`（Qwen4 コミット `e45bb95` / Strata 0.2.29）を使い、無い場合は `Qwen4-35B-A3B-MTP.strata` にフォールバックします。
 - `-Loop` / `-LoopPasses N`（任意）はループパスを有効化します（`--loop N --loop-file Qwen4-35B-A3B-Loop.safetensors --loop-coda auto`）。MTP 投機デコードと HIP グラフは自動的に無効になります。
 
 **Ally X での Loop モード A/B（論理パズル・`<think>` モード）:** `-Loop`（2 パス）を有効にすると生の decode 速度は下がる（**22.8 → 13.4 tok/s**）一方、思考／出力トークンがほぼ半減（**1,241 → 631 tok、-49.2%**）し、純粋な生成時間は短縮されました（**54.4 秒 → 47.1 秒**）。`<think>` 推論向けのオプトインとして推奨し、通常の対話やコード編集では Loop を **OFF**（最大 **50.1 tok/s**）のままにしてください。
@@ -140,12 +143,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\allyx\install_desk
 
 ## 256K `int8` 長文ベンチマーク（Needle-in-a-Haystack）
 
-| 入力トークン数 | Prefill 速度 | Prefill 時間 | Decode 速度 | Needle 正答 |
+新 MTP ヘッド（`Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata`、Qwen4 コミット `e45bb95` / Strata 0.2.29）で `opt256k`（`Server16G`: 256K・`--kv int8`・全最適化 ON）を再計測。画面オンのまま（15W 制限なし）：
+
+| 目標長 | Prefill 速度 | Decode 速度（新 MTP） | Decode 速度（旧 MTP） | Needle 正答 |
 | :--- | :--- | :--- | :--- | :--- |
-| 1,851 tok | **415.4 tok/s** | 4.46 s | 15.7 tok/s | 正解 |
-| 7,095 tok | **389.4 tok/s** | 18.22 s | 16.4 tok/s | 正解 |
-| 14,090 tok | **370.7 tok/s** | 38.01 s | 23.7 tok/s | 正解 |
-| 28,073 tok | **340.8 tok/s** | 82.37 s | 21.6 tok/s | 正解 |
+| 2K (1,851 tok) | **416 tok/s** | **16.3 tok/s** | 15.7 tok/s | 正解 |
+| 8K (7,095 tok) | **390 tok/s** | **17.4 tok/s** | 16.4 tok/s | 正解 |
+| 16K (14,090 tok) | **373 tok/s** | **25.9 tok/s** | 23.7 tok/s | 正解 |
+| 32K (28,073 tok) | **342 tok/s** | **25.0 tok/s**（**+15.7%**） | 21.6 tok/s | 正解 |
+
+**4/4 正解**。`Hybrid14G` プリセット（14GB/10GB・128K・`--kv int8`）も新 MTP で動作確認: Decode **`24.0 tok/s`**（短い確認プロンプトで Prefill `83 tok/s`）。
 
 ---
 
@@ -166,6 +173,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\allyx\install_desk
 
 ※ 論理推論は双方とも丁寧な解説が `max_tokens=384` 上限に到達し途中打ち切りになったための FAIL であり、最適化による劣化ではありません。
 
+#### 新 MTP ヘッドでの再計測（`opt256k`、**5/6 PASS**）
+
+`Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata`（Qwen4 コミット `e45bb95` / Strata 0.2.29）での分野別 Decode 速度と MTP ドラフト採択率：
+
+| 分野（`id`） | 結果 | Decode 速度 | MTP 採択率 |
+| :--- | :--- | :--- | :--- |
+| 数学・多段階計算（`math`） | **PASS** | **`24.5 tok/s`** | – |
+| 論理推論※（`logic`） | FAIL | `22.2 tok/s` | – |
+| コーディング（`coding`） | **PASS** | **`23.4 tok/s`** | 53% |
+| 日本語長文読解 8K（`needle_8k`） | **PASS** | `18.9 tok/s` | 40% |
+| 医療専門解説（`medical_ja`） | **PASS** | `16.9 tok/s` | 27% |
+| 構造化出力 JSON 厳密（`json_strict`） | **PASS** | **`24.3 tok/s`** | 62% |
+
 ### 2. モデル量子化（`Compact.strata` vs BF16 標準）による精度差
 
 出典：[strata-engine/Qwen4-35B-A3B-Strata README](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/raw/main/README.md)（36 プロンプト / 5,760 トークン）
@@ -184,7 +204,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\allyx\install_desk
 - **OS**: Windows 11 Home（電源プラン: Turbo）
 - **モデル**:
   - `Qwen4-35B-A3B-Compact.strata`（`10.70 GiB` — Trunk `2.11 GiB` + 10,240 Experts `8.00 GiB`）
-  - `Qwen4-35B-A3B-MTP.strata`（`357.8 MiB`）
+  - `Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata`（新 MTP ヘッド、Qwen4 コミット `e45bb95` / Strata 0.2.29。フォールバック: `Qwen4-35B-A3B-MTP.strata`、`357.8 MiB`）
   - `Qwen4-35B-A3B-engram-Q8_0.gguf_file`（`20.26 GiB` — SSD 上・OS ファイルキャッシュ経由）
 - **日本語簡体字抑制リスト**: `scripts/allyx/ban_tokens_zh.txt`（JIS X 0213 外 CJK + 中国語固有表現 22,248 トークン）
 

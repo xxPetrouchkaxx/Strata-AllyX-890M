@@ -12,7 +12,7 @@ Forked from [Niko1221/Strata](https://github.com/Niko1221/Strata) under the orig
 
 - **2K Prefill + MTP**: **`426.2 tok/s`** (`4.69 s` — **5.9×** faster than `llama.cpp` Vulkan, **2.7×** faster than stock `strata-q4-lite`)
 - **Code-Edit Decode**: **`50.1 tok/s`** (peak **`50.25 tok/s`**; 3 consecutive runs >50 tok/s: `50.25 / 50.14 / 50.03 tok/s`, 100% `IDENTICAL` greedy; up from `45.8 tok/s`) via lossless N-gram + MTP K=2 hybrid speculation with O(1) hash-indexed N-gram lookup, bucketed windows and fixed-cap N-gram tuning (`STRATA_Q4_NGRAM_ADAPT=0`, `STRATA_Q4_NGRAM_DRAFT=7`, `STRATA_Q4_NGRAM_CHAIN=0`) baked into `start_strata_qwen4.ps1`
-- **Long Context**: **`256K` daily preset / up to `320K` verified** (`--kv int8`, all 10,240 experts resident in VRAM; **`340.8 tok/s`** prefill at 28K tokens with **4/4 = 100%** Needle-in-a-Haystack retrieval)
+- **Long Context**: **`256K` daily preset / up to `320K` verified** (`--kv int8`, all 10,240 experts resident in VRAM; **`342 tok/s`** prefill / **`25.0 tok/s`** decode at 32K-class (28K-token) prompts with **4/4 = 100%** Needle-in-a-Haystack retrieval, updated MTP head)
 - **Zero-Regression Verification**: Identical greedy output (`64/64` tokens `IDENTICAL`) across 2K / LRU / code-edit benchmarks, and matching pass/fail across 6 domains vs stock 64K `fp16` (**1.96×** faster 8K prefill)
 - **Optional Language-Safe GPU Logit Mask**: Zero-overhead (`~0.1%`) GPU token ban (`STRATA_Q4_BAN_TOKENS`) eliminating non-JIS simplified Chinese character leaks in Japanese outputs (`3 → 0` chars; disable with `-AllowChinese`)
 
@@ -68,7 +68,8 @@ Download the model files from Hugging Face: **[strata-engine/Qwen4-35B-A3B-Strat
 C:\src\Strata\                                  <- this repository (engine build in dist\strata-windows-x64-hip\, venv in terminal\.venv\)
 C:\llm\models\Qwen4-35B-A3B-Strata\
     Qwen4-35B-A3B-Compact.strata                (10.70 GiB, required)
-    Qwen4-35B-A3B-MTP.strata                    (357.8 MiB, required: MTP speculative decoding)
+    Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata   (required: updated MTP head from Qwen4 commit e45bb95 / Strata 0.2.29)
+    Qwen4-35B-A3B-MTP.strata                    (357.8 MiB, fallback: original MTP head, used only if the file above is missing)
     tokenizer\                                  (required; converted\tokenizer\ is used first if present)
     Qwen4-35B-A3B-Loop.safetensors              (140.5 MiB, optional: only for -Loop)
     ban_tokens_zh.txt                           (optional; falls back to scripts\allyx\ban_tokens_zh.txt)
@@ -90,7 +91,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\allyx\install_desk
 This creates **`Qwen4 Launcher`** on your Desktop. Double-click it to open a touch-friendly WPF GUI (`scripts/allyx/Qwen4_Launcher.ps1`, no console window):
 
 - **4 preset buttons**: `Server16G` (256K int8, default) / `Hybrid14G` (128K int8) / `Compact12G` (64K int8) / `Fast64K` (64K fp16, fastest)
-- **Option toggles**: QuietGPU (`-QuietGPU -Force`), thinking/answer temperature split 0.9 → 0.6, Chinese-token ban, display-off after 3 min (`-DisplayOffMin 3` burn-in protection; the system itself never sleeps while serving), Loop mode (`-Loop`)
+- **Option toggles**: QuietGPU (`-QuietGPU -Force`), thinking/answer temperature split 0.9 → 0.6, Chinese-token ban, display-off after 3 min (`-DisplayOffMin 3`, **off by default**: once the display turns off, Windows caps the Ally X APU at ~15W; the system itself never sleeps while serving), Loop mode (`-Loop`)
 - **Live status**: RUNNING / STOPPED badge, server & engine PIDs, APU temperature (refreshed every 2 s)
 - **STOP** button (unloads the model and stops the server), **Open Web UI** and **Open log** buttons (log: `%TEMP%\strata_qwen4_launcher.log`)
 
@@ -139,6 +140,8 @@ Open **http://127.0.0.1:8080/** (or `http://<your-tailscale-ip>:8080/` when usin
 - `-QuietGPU` detects background apps competing for the Radeon 890M iGPU and automatically switches the Windows power plan to **Turbo** (restoring the previous plan on exit).
 - `-ThinkTemp 0.9` / `-AnswerTemp 0.6` (default ON) sample `<think>...</think>` at 0.9 and the answer after `</think>` at 0.6 for sampled requests (`temperature > 0`); greedy requests are unchanged. Use `-ThinkTemp 0` to disable the split.
 - Override any preset parameter directly with `-Ctx`, `-Kv`, or `-VramReserve` (e.g., `-Preset Server16G -Ctx 327680`).
+- `-DisplayOffMin` now defaults to **`0`**: the AC display timeout is set to never (`powercfg /change monitor-timeout-ac 0`) and `SetThreadExecutionState(0x80000003)` (`ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED`) keeps the display awake, because on the Ally X Windows drops the APU to a **~15W TDP cap** as soon as the display turns off (decode slows down sharply; with the display on the APU keeps its full Turbo power budget). As a gentle burn-in guard the panel is dimmed to **5%** via `WmiMonitorBrightnessMethods` (silently skipped if unsupported) and restored on exit. `-DisplayOffMin N` (`N > 0`) brings back the old display-off behaviour.
+- The launcher uses `Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata` (updated MTP head, Qwen4 commit `e45bb95` / Strata 0.2.29) and falls back to `Qwen4-35B-A3B-MTP.strata` if it is not present.
 - `-Loop` / `-LoopPasses N` (opt-in) runs the model with loop passes (`--loop N --loop-file Qwen4-35B-A3B-Loop.safetensors --loop-coda auto`); MTP speculation and HIP graphs are disabled automatically.
 
 **Loop mode A/B on Ally X (logic puzzle, `<think>` mode):** enabling `-Loop` (2 passes) lowers raw decode speed (**22.8 -> 13.4 tok/s**), but cut thinking/output tokens nearly in half (**1,241 -> 631 tok, -49.2%**), shortening pure generation time (**54.4 s -> 47.1 s**). Recommended as an opt-in for `<think>` reasoning; keep Loop **OFF** for normal chat and code editing (up to **50.1 tok/s**).
@@ -147,12 +150,16 @@ Open **http://127.0.0.1:8080/** (or `http://<your-tailscale-ip>:8080/` when usin
 
 ## 256K `int8` Long-Context Benchmark (Needle-in-a-Haystack)
 
-| Prompt Length | Prefill Speed | Prefill Time | Decode Speed | Needle Retrieval |
+Re-measured with the updated MTP head (`Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata`, Qwen4 commit `e45bb95` / Strata 0.2.29) on `opt256k` (`Server16G`: 256K, `--kv int8`, all optimizations ON), display kept on (no 15W cap):
+
+| Target Length | Prefill Speed | Decode Speed (new MTP) | Decode Speed (old MTP) | Needle Retrieval |
 | :--- | :--- | :--- | :--- | :--- |
-| 1,851 tok | **415.4 tok/s** | 4.46 s | 15.7 tok/s | **HIT** |
-| 7,095 tok | **389.4 tok/s** | 18.22 s | 16.4 tok/s | **HIT** |
-| 14,090 tok | **370.7 tok/s** | 38.01 s | 23.7 tok/s | **HIT** |
-| 28,073 tok | **340.8 tok/s** | 82.37 s | 21.6 tok/s | **HIT** |
+| 2K (1,851 tok) | **416 tok/s** | **16.3 tok/s** | 15.7 tok/s | **HIT** |
+| 8K (7,095 tok) | **390 tok/s** | **17.4 tok/s** | 16.4 tok/s | **HIT** |
+| 16K (14,090 tok) | **373 tok/s** | **25.9 tok/s** | 23.7 tok/s | **HIT** |
+| 32K (28,073 tok) | **342 tok/s** | **25.0 tok/s** (**+15.7%**) | 21.6 tok/s | **HIT** |
+
+**4/4 HIT**. `Hybrid14G` preset check (14GB/10GB, 128K, `--kv int8`) with the new MTP: **`24.0 tok/s`** decode (`83 tok/s` prefill on the short check prompt).
 
 ---
 
@@ -173,6 +180,19 @@ Measured on identical `Compact.strata` weights at `temperature=0.0` (repro scrip
 
 *\*Both runs hit the 384-token generation cap during step-by-step explanation before printing the final answer line (not an optimization regression).*
 
+#### Re-run with the updated MTP head (`opt256k`, **5/6 pass**)
+
+`Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata` (Qwen4 commit `e45bb95` / Strata 0.2.29); decode speed and MTP draft acceptance per domain:
+
+| Domain (`id`) | Result | Decode Speed | MTP Acceptance |
+| :--- | :--- | :--- | :--- |
+| Multi-step Math (`math`) | **PASS** | **`24.5 tok/s`** | – |
+| Logic Reasoning* (`logic`) | FAIL | `22.2 tok/s` | – |
+| Coding (`coding`) | **PASS** | **`23.4 tok/s`** | 53% |
+| Long Doc QA 8K (`needle_8k`) | **PASS** | `18.9 tok/s` | 40% |
+| Medical Domain JP (`medical_ja`) | **PASS** | `16.9 tok/s` | 27% |
+| Strict JSON Output (`json_strict`) | **PASS** | **`24.3 tok/s`** | 62% |
+
 ### 2. Model Quantization Delta (`Compact.strata` vs Original BF16)
 
 Source: [strata-engine/Qwen4-35B-A3B-Strata README](https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/raw/main/README.md) (36 prompts / 5,760 tokens):
@@ -191,7 +211,7 @@ Source: [strata-engine/Qwen4-35B-A3B-Strata README](https://huggingface.co/strat
 - **OS**: Windows 11 Home (Power Plan: Turbo)
 - **Model Files**:
   - `Qwen4-35B-A3B-Compact.strata` (`10.70 GiB` — `2.11 GiB` trunk + `8.00 GiB` 10,240 experts)
-  - `Qwen4-35B-A3B-MTP.strata` (`357.8 MiB`)
+  - `Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata` (updated MTP head, Qwen4 commit `e45bb95` / Strata 0.2.29; fallback: `Qwen4-35B-A3B-MTP.strata`, `357.8 MiB`)
   - `Qwen4-35B-A3B-engram-Q8_0.gguf_file` (`20.26 GiB` on SSD via Windows OS file cache)
 - **Token Ban List (Optional)**: `scripts/allyx/ban_tokens_zh.txt` (22,248 non-JIS-X-0213 CJK + Chinese-only token IDs)
 

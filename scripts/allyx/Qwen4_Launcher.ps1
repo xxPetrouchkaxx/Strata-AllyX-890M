@@ -106,7 +106,7 @@ $Script:PendingAt = $null
           <CheckBox x:Name="ChkQuiet" IsChecked="True" Content="QuietGPU (-QuietGPU -Force)"/>
           <CheckBox x:Name="ChkTemp"  IsChecked="True" Content="動的温度切替 0.9→0.6 (-ThinkTemp 0.9 -AnswerTemp 0.6)"/>
           <CheckBox x:Name="ChkBan"   IsChecked="True" Content="簡体字BAN ON"/>
-          <CheckBox x:Name="ChkDisp"  IsChecked="True" Content="画面オフ 3分 (-DisplayOffMin 3)"/>
+          <CheckBox x:Name="ChkDisp"  IsChecked="False" Content="画面オフ 3分 (-DisplayOffMin 3、オフ中は約15W制限)"/>
           <CheckBox x:Name="ChkLoop"  IsChecked="False" Content="Loop モード 2周 (-Loop)"/>
         </StackPanel>
       </Border>

@@ -30,8 +30,12 @@
     .\start_strata_qwen4.ps1 -AllowChinese         # no Chinese-token ban (STRATA_Q4_BAN_TOKENS unset)
     .\start_strata_qwen4.ps1 -ThinkTemp 0.9 -AnswerTemp 0.6  # thinking/answer temperature split (-ThinkTemp 0 = off)
     .\start_strata_qwen4.ps1 -Loop -LoopPasses 2   # loop mode (Qwen4-35B-A3B-Loop.safetensors), no MTP/spec, STRATA_Q4_GRAPH=0
-    .\start_strata_qwen4.ps1 -DisplayOffMin 0      # keep-awake only, leave the AC display timeout alone (default 3 min = burn-in guard)
-  While serving: system never sleeps (SetThreadExecutionState ES_CONTINUOUS|ES_SYSTEM_REQUIRED, standby-timeout-ac 0), display may turn off.
+    .\start_strata_qwen4.ps1 -DisplayOffMin 3      # old behaviour: let the display turn off after 3 min (Ally X then drops to a ~15W TDP cap)
+  While serving (default -DisplayOffMin 0): system never sleeps and the display stays on
+  (SetThreadExecutionState ES_CONTINUOUS|ES_SYSTEM_REQUIRED|ES_DISPLAY_REQUIRED, standby-timeout-ac 0, monitor-timeout-ac 0),
+  because on Ally X Windows caps the APU at ~15W once the display turns off. Brightness is dimmed to 5% (WMI; ignored if unsupported)
+  as a burn-in guard and restored on exit.
+  MTP head: Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata (Qwen4 commit e45bb95 / Strata 0.2.29), falls back to Qwen4-35B-A3B-MTP.strata.
   The previous power plan and execution state are restored when the server stops (Ctrl+C).
 #>
 [CmdletBinding()]
@@ -55,7 +59,7 @@ param(
   [int]$GpuMemMiB = 768,        # ... or holding more than this much GPU memory (dedicated + shared)
   [double]$ThinkTemp = 0.9,     # temperature inside <think>...</think> (STRATA_Q4_THINK_TEMP); 0 = disable the split
   [double]$AnswerTemp = 0.6,    # temperature after </think> (STRATA_Q4_ANSWER_TEMP); 0 = use the request temperature
-  [int]$DisplayOffMin = 3       # burn-in guard: AC display-off timeout in minutes while serving (system never sleeps); 0 = don't change
+  [int]$DisplayOffMin = 0       # 0 = keep the display on (ES_DISPLAY_REQUIRED, avoids the display-off ~15W cap) + dim to 5%; N > 0 = AC display-off after N min
 )
 $ErrorActionPreference = 'Stop'
 
@@ -77,7 +81,8 @@ $Dist   = "$Strata\dist\strata-windows-x64-hip"
 $Exe    = "$Dist\strata-q4-lite.exe"
 $Models = 'C:\llm\models\Qwen4-35B-A3B-Strata'
 $Model  = "$Models\Qwen4-35B-A3B-Compact.strata"
-$Mtp    = "$Models\Qwen4-35B-A3B-MTP.strata"
+$Mtp    = "$Models\Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata"   # updated MTP head (Qwen4 commit e45bb95 / Strata 0.2.29)
+if (-not (Test-Path $Mtp)) { $Mtp = "$Models\Qwen4-35B-A3B-MTP.strata" }  # fallback: original MTP head
 $Ple    = 'C:\llm\models\Qwen4-35B-A3B-GGUF\Qwen4-35B-A3B-engram-Q8_0.gguf_file'
 $Tok    = "$Models\converted\tokenizer"
 if (-not (Test-Path $Ple)) { $Ple = "$Models\Qwen4-35B-A3B-PLE-Q8_0.gguf" }  # fallback: PLE table as downloaded from Hugging Face
@@ -252,24 +257,46 @@ $shownHost = if ($BindHost -in @('0.0.0.0','::')) { '127.0.0.1' } else { $BindHo
 Write-Host "API / Web UI: http://${shownHost}:$Port  (bind $BindHost, config $Cfg)" -ForegroundColor Green
 Set-Location "$Strata\terminal\serve"
 
-# ---------------------------------------------------------------- keep awake, let the display turn off (burn-in guard)
-# ES_CONTINUOUS | ES_SYSTEM_REQUIRED (0x80000001) WITHOUT ES_DISPLAY_REQUIRED: system stays awake, display may still blank.
+# ---------------------------------------------------------------- keep awake, keep the display on (avoid the ~15W cap)
+# On Ally X, Windows drops the APU to a ~15W power cap once the display turns off, so decode slows down a lot.
+# Default (-DisplayOffMin 0): ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED (0x80000003) + monitor-timeout-ac 0,
+# and the panel is dimmed to 5% as a burn-in guard. -DisplayOffMin N > 0 restores the old 0x80000001 behaviour.
 # Applied after Set-TurboPower so powercfg /change hits the scheme that is active while serving.
 if (-not ('StrataPower.Native' -as [type])) {
   Add-Type -Namespace StrataPower -Name Native -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);'
 }
-$esPrev = [StrataPower.Native]::SetThreadExecutionState([uint32]2147483649)  # 0x80000001
+$keepDisplay = ($DisplayOffMin -le 0)
+$esFlags = if ($keepDisplay) { [uint32]2147483651 } else { [uint32]2147483649 }  # 0x80000003 / 0x80000001
+$esPrev = [StrataPower.Native]::SetThreadExecutionState($esFlags)
 if ($esPrev -eq 0) { Write-Host '  SetThreadExecutionState failed (system may sleep)' -ForegroundColor Yellow }
-else { Write-Host '  keep-awake: ES_CONTINUOUS|ES_SYSTEM_REQUIRED (display can turn off)' -ForegroundColor DarkGray }
+elseif ($keepDisplay) { Write-Host '  keep-awake: ES_CONTINUOUS|ES_SYSTEM_REQUIRED|ES_DISPLAY_REQUIRED (display stays on, no 15W cap)' -ForegroundColor DarkGray }
+else { Write-Host '  keep-awake: ES_CONTINUOUS|ES_SYSTEM_REQUIRED (display can turn off; Ally X may drop to ~15W)' -ForegroundColor DarkGray }
 powercfg /change standby-timeout-ac 0 2>$null
-if ($DisplayOffMin -gt 0) {
-  powercfg /change monitor-timeout-ac $DisplayOffMin 2>$null
-  Write-Host "  AC: display off after $DisplayOffMin min, sleep never" -ForegroundColor DarkGray
-} else { Write-Host '  AC: sleep never (display timeout unchanged)' -ForegroundColor DarkGray }
+powercfg /change monitor-timeout-ac $DisplayOffMin 2>$null
+if ($keepDisplay) { Write-Host '  AC: display never off, sleep never' -ForegroundColor DarkGray }
+else { Write-Host "  AC: display off after $DisplayOffMin min, sleep never" -ForegroundColor DarkGray }
+
+# gentle burn-in guard while the display stays on: dim to 5% (silently skipped when WMI brightness is unsupported)
+$prevBrightness = $null
+if ($keepDisplay) {
+  try {
+    $cur = Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightness -ErrorAction Stop | Select-Object -First 1
+    if ($cur) { $prevBrightness = [int]$cur.CurrentBrightness }
+    Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightnessMethods -ErrorAction Stop |
+      ForEach-Object { [void](Invoke-CimMethod -InputObject $_ -MethodName WmiSetBrightness -Arguments @{ Timeout = [uint32]0; Brightness = [byte]5 } -ErrorAction Stop) }
+    Write-Host "  brightness: 5% (was $prevBrightness%, restored on exit)" -ForegroundColor DarkGray
+  } catch { $prevBrightness = $null }
+}
 
 try {
   & $Py $Server --engine strata --config $Cfg --host $BindHost --port $Port
 } finally {
   [void][StrataPower.Native]::SetThreadExecutionState([uint32]2147483648)  # 0x80000000 = ES_CONTINUOUS only (clear)
+  if ($null -ne $prevBrightness) {
+    try {
+      Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightnessMethods -ErrorAction Stop |
+        ForEach-Object { [void](Invoke-CimMethod -InputObject $_ -MethodName WmiSetBrightness -Arguments @{ Timeout = [uint32]0; Brightness = [byte]$prevBrightness } -ErrorAction Stop) }
+    } catch { }
+  }
   if ($prevScheme) { powercfg /setactive $prevScheme 2>$null; Write-Host "power plan restored ($prevScheme)" -ForegroundColor DarkGray }
 }
